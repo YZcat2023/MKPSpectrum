@@ -4650,6 +4650,37 @@ class ModelAPI:
             'segment_dir': layer_dir,
         }
 
+    @staticmethod
+    def _planar_orca_host():
+        """Use the selected Orca machine for each job, never a cached device address."""
+        import json
+        import os
+        from pathlib import Path
+        from urllib.parse import urlsplit
+
+        root = Path(os.environ['APPDATA']) / 'OrcaSlicer'
+        # Orca appends a checksum after the JSON document.
+        text = (root / 'OrcaSlicer.conf').read_text(encoding='utf-8-sig')
+        config, _ = json.JSONDecoder().raw_decode(text.lstrip())
+        name = config.get('presets', {}).get('machine', '')
+        if not name or Path(name).name != name:
+            raise ValueError('Orca 当前没有有效的打印机预设')
+        matches = [folder / 'machine' / (name + '.json')
+                   for folder in (root / 'user').iterdir()
+                   if (folder / 'machine' / (name + '.json')).is_file()]
+        if len(matches) != 1:
+            raise ValueError(f'Orca 打印机预设 {name} 匹配到 {len(matches)} 份 JSON，请检查配置')
+        preset = json.loads(matches[0].read_text(encoding='utf-8-sig'))
+        if preset.get('name') != name:
+            raise ValueError('Orca 打印机预设名称与文件不一致')
+        raw = (preset.get('print_host') or '').strip()
+        url = urlsplit(raw if '://' in raw else 'http://' + raw)
+        if (not url.hostname or url.scheme != 'http' or url.username is not None
+                or url.port not in (None, 80, 7125) or url.path not in ('', '/')
+                or url.query or url.fragment or any(c.isspace() for c in raw)):
+            raise ValueError(f'Orca 预设 {name} 的 print_host 不是有效的 Moonraker 主机')
+        return f'[{url.hostname}]' if ':' in url.hostname else url.hostname
+
     def planar_strip_slice(self, png_base64, z_height=0.0):
         """平面打印条带切割：完全对齐正常纹理切片流程（alpha渐变、块合并、
         MBRUSH_UPLOAD、MBD转换、_temp.zip打包），作为单层"0000"处理，无擦塔。
@@ -4705,7 +4736,7 @@ class ModelAPI:
             if not settings.get('success'):
                 return {'success': False, 'error': '无法读取打印机设置'}
             s = settings.get('settings', {})
-            printer_addr = (s.get('printerAddress') or '').strip()
+            printer_addr = self._planar_orca_host()
             head_addr = (s.get('headAddress') or '').strip()
         except Exception as e:
             return {'success': False, 'error': f'读取设置失败: {e}'}
