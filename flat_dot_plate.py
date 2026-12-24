@@ -14,13 +14,15 @@ _core.swath_width_mm.restype = ct.c_double
 _core.encode.argtypes = [_ptr, _int, _ptr, _int]
 _core.dx.argtypes = [_int, _int]
 _core.feed_rows.restype = _int
+_core.feed_offset.argtypes = [_int, _int]
+_core.feed_offset.restype = ct.c_double
 _core.split_rows.argtypes = [_ptr, _int, _int, _int, _int, _int]
 _core.split_rows.restype = None
 ROWS = _core.swath_rows()
 STRIDE = _core.feed_rows()
 HEAD_WIDTH_MM = _core.swath_width_mm()
-STEP_MM = STRIDE * HEAD_WIDTH_MM / ROWS
-OVERLAP_MM = (ROWS - STRIDE) * HEAD_WIDTH_MM / ROWS
+STEP_MM = STRIDE * HEAD_WIDTH_MM / ROWS + (_core.feed_offset(1, 1) - _core.feed_offset(0, 1))
+OVERLAP_MM = HEAD_WIDTH_MM - STEP_MM
 TAIL_MM = 12.0
 
 
@@ -110,20 +112,36 @@ def write_blocks(rgba, directory, bed, lead, density, shear, offset_x, offset_y,
     """Preview and upload use the same MBD files, path extents and block numbers."""
     plate = DotPlate(rgba, bed, density, shear)
     blocks = []
-    strips = 0
+    active = []
     for i in range(len(plate.tops)):
-        y = round(bed - HEAD_WIDTH_MM / 2 - plate.tops[i] / plate.ppm, 3)
         count = len(blocks)
         for x, width, data in plate.blocks(i, lead):
             x, width = round(x, 3), round(width, 3)
             end = x + width + offset_x
             if not (end <= bed < end + TAIL_MM):
                 end += TAIL_MM
-            if not (bounds['xMin'] <= x + offset_x and end <= bounds['xMax']
-                    and bounds['yMin'] <= y + offset_y <= bounds['yMax']):
-                raise ValueError(f'条带 {i+1} 超出喷墨范围：X {x+offset_x:.3f}–{end:.3f}，Y {y+offset_y:.3f}，请调整图案位置')
+            if not (bounds['xMin'] <= x + offset_x and end <= bounds['xMax']):
+                raise ValueError(f'条带 {i+1} 超出喷墨范围：X {x+offset_x:.3f}–{end:.3f}，请调整图案位置')
             name = f'{len(blocks):05d}.mbd'
             (Path(directory) / name).write_bytes(plate.encode(data))
-            blocks.append(dict(x_mm=x, w_mm=width, y_mm=y, file=name))
-        strips += int(len(blocks) != count)
-    return blocks, strips
+            blocks.append(dict(x_mm=x, w_mm=width, file=name))
+        if len(blocks) != count:
+            active.append((i, count, len(blocks)))
+
+    # Flat passes run toward decreasing Y. Only actual neighbours share
+    # a correction; blank space and multiple X blocks do not add steps.
+    first = 0
+    while first < len(active):
+        stop = first + 1
+        while stop < len(active) and active[stop][0] == active[stop - 1][0] + 1:
+            stop += 1
+        for j in range(first, stop):
+            i, begin, end = active[j]
+            trim = _core.feed_offset(j - first, stop - first - 1)
+            y = round(bed - HEAD_WIDTH_MM / 2 - plate.tops[i] / plate.ppm - trim, 3)
+            if not bounds['yMin'] <= y + offset_y <= bounds['yMax']:
+                raise ValueError(f'条带 {i+1} 超出喷墨范围：Y {y+offset_y:.3f}，请调整图案位置')
+            for block in blocks[begin:end]:
+                block['y_mm'] = y
+        first = stop
+    return blocks, len(active)

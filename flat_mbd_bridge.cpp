@@ -15,6 +15,9 @@ extern "C" __declspec(dllexport) int plate(const uint8_t *rgb,int w,int h,int bl
 extern "C" __declspec(dllexport) int swath_rows() noexcept { return MBD_STRIP_ROWS; }
 extern "C" __declspec(dllexport) double swath_width_mm() noexcept { return swath_mm; }
 extern "C" __declspec(dllexport) int feed_rows() noexcept { return stride_rows; }
+extern "C" __declspec(dllexport) double feed_offset(int index, int last) noexcept {
+    return feed_offset_mm(index, last);
+}
 extern "C" __declspec(dllexport) void split_rows(uint8_t *dots, int width, int left, int top,
                                                 int above, int below) noexcept {
     for (int offset = 0; offset < overlap_rows; ++offset) {
