@@ -324,6 +324,8 @@ class BedPreview {
             const urlLang = params.get('lang');
             if (urlLang === 'en-US' || urlLang === 'zh-CN') return urlLang;
         } catch (e) {}
+        const initial = window.__INITIAL_LANGUAGE;
+        if (initial === 'en-US' || initial === 'zh-CN') return initial;
         const saved = localStorage.getItem('mkp-language');
         return /^en/i.test(saved || '') ? 'en-US' : 'zh-CN';
     }
@@ -9269,6 +9271,12 @@ updateObjectList() {
     _setTrailingText(selector, cn, en) {
         document.querySelectorAll(selector).forEach(el => {
             const text = this.t(cn, en);
+            const marker = Array.from(el.children).find(child => child.dataset.i18n === cn);
+            if (marker) {
+                const label = Array.from(marker.childNodes).find(n => n.nodeType === 3);
+                if (label) label.nodeValue = text;
+                return;
+            }
             const last = el.lastChild;
             if (last && last.nodeType === Node.TEXT_NODE) {
                 last.textContent = text;
@@ -9359,7 +9367,7 @@ updateObjectList() {
         this._setText('#nav-device, #sidebar-nav-device span', 'mkpweb.device', 'Device');
         this._setText('#nav-calibrate, #sidebar-nav-calibrate span', 'mkpweb.calibrate', 'Inkjet offset calibration');
         this._setText('#btn-flat-slice', 'mkpweb.send', 'Send and print');
-        this._setText('#btn-model-slice', 'Texture slice', 'Texture Slice');
+        this._setText('#btn-model-slice', '纹理切片', 'Texture Slice');
         this._setText('#btn-print-gcode', 'mkpweb.print', 'Print now');
 
         this._setText('#sidebar-import-file span', '导入文件', 'Import File');
@@ -9424,9 +9432,8 @@ updateObjectList() {
         this._setTitle('#btn-minimize', '最小化', 'Minimize');
         this._setTitle('#btn-maximize', '最大化', 'Maximize');
         this._setTitle('#btn-close', '关闭', 'Close');
-        this._setTitle('#btn-model-retry', 'Retry slicing', 'Retry Slicing');
+        this._setTitle('#btn-model-retry', '重试切片', 'Retry Slicing');
 
-        this._setupNativeLabels();
         this._translateSelectOption('language-select', 'zh-CN', '简体中文', 'Simplified Chinese');
         this._translateSelectOption('language-select', 'en-US', 'English', 'English');
         this._translateSelectOption('grid-theme-select', 'dark', '深色', 'Dark');
@@ -9437,13 +9444,6 @@ updateObjectList() {
         this._setSettingsSelectValue('grid-theme-select', this.gridTheme);
         this._setSettingsSelectValue('camera-mode-select', this.cameraMode);
         this._setSettingsSelectValue('gcode-slicer-select', this.gcodeSlicerType);
-    }
-
-    _setupNativeLabels() {
-        // Keyed strings take precedence. Use script-independent text-node update on shared pages.
-        document.querySelectorAll('[data-i18n]').forEach(el => {
-            Array.from(el.childNodes).filter(n => n.nodeType === 3).forEach(n => { if(/^mkpweb\./.test(el.dataset.i18n)) n.textContent=''; });
-        });
     }
 
     // 设置对话框
@@ -15092,6 +15092,8 @@ updateObjectList() {
 
 async function resolveInitialLanguage() {
     if (window.__MKP_ORCA) return window.__MKP_EDIT_LANGUAGE || window.__MKP_LANGUAGE || 'en-US';
+    const requested = new URLSearchParams(window.location.search).get('lang');
+    if (requested === 'en-US' || requested === 'zh-CN') return requested;
     const saved = localStorage.getItem('mkp-language');
     if (saved === 'en-US' || saved === 'zh-CN') return saved;
 
@@ -15114,6 +15116,7 @@ async function resolveInitialLanguage() {
 
 document.addEventListener('DOMContentLoaded', async () => {
     try {
+        window.__mkpCaptureStaticLabels();
         window.__INITIAL_LANGUAGE = await resolveInitialLanguage();
         if (window.__MKP_ORCA && window.__MKP_BOOT_LANGUAGE) {
             window.__mkpHostLanguage(window.__MKP_BOOT_LANGUAGE);
