@@ -4661,6 +4661,12 @@ class ModelAPI:
         import shutil
         from PIL import Image
 
+        from flat_preset import prepare_planar_macros
+        try:
+            prepare_planar_macros(inkjet)
+        except ValueError as e:
+            return {'success': False, 'error': str(e)}
+
         # ---- 目录准备 ----
         preview_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Texture/Preview')
         segment_temp = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Texture/Segment/_temp')
@@ -4719,7 +4725,7 @@ class ModelAPI:
         }
 
     @staticmethod
-    def _planar_orca_host():
+    def _planar_orca_host(expected_machine):
         """Use the selected Orca machine for each job, never a cached device address."""
         import json
         import os
@@ -4733,6 +4739,8 @@ class ModelAPI:
         name = config.get('presets', {}).get('machine', '')
         if not name or Path(name).name != name:
             raise ValueError('Orca 当前没有有效的打印机预设')
+        if name != expected_machine:
+            raise ValueError('当前打印机与 Orca 发送目标不一致，请确认打印机预设后重试。')
         matches = [folder / 'machine' / (name + '.json')
                    for folder in (root / 'user').iterdir()
                    if (folder / 'machine' / (name + '.json')).is_file()]
@@ -4764,7 +4772,6 @@ class ModelAPI:
         import io
         import os
         import uuid
-        import json as _json
         import math
         import zipfile
         import tempfile
@@ -4776,6 +4783,13 @@ class ModelAPI:
             BED_SIZE_MM, TRAVEL_SPEED_MM_S, TRAVEL_ACCEL_MM_S2, PRINT_SPEED_MM_S,
             HEAD_INITIAL_X_MM, HEAD_INITIAL_Y_MM, BLOCK_LEADIN_MM, _calculate_travel_time,
         )
+
+        from flat_preset import prepare_planar_macros
+        try:
+            expanded_grab, expanded_release = prepare_planar_macros(
+                inkjet, z_height)
+        except ValueError as e:
+            return {'success': False, 'error': str(e)}
 
         LAYER_NAME = 'layer_0000'
         flat_tail_mm = TAIL_MM
@@ -4802,7 +4816,7 @@ class ModelAPI:
             if not settings.get('success'):
                 return {'success': False, 'error': '无法读取打印机设置'}
             s = settings.get('settings', {})
-            printer_addr = self._planar_orca_host()
+            printer_addr = self._planar_orca_host(inkjet['machine_name'])
             head_addr = (s.get('headAddress') or '').strip()
             inkjet_range = s.get('inkjetRange') or {
                 'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250
@@ -4857,7 +4871,7 @@ class ModelAPI:
                 print(f'[平面打印] 喷墨配置: offset=({offset_x},{offset_y}), '
                       f'shear={shear_mm}mm, density={inkjet_density}%, speed={print_speed}mm/s, repeat={repeat_count}')
         except Exception as e:
-            print(f'[平面打印] 读取喷墨配置失败，使用默认值: {e}')
+            return {'success': False, 'error': f'读取 Orca 喷墨预设失败: {e}'}
 
         # ---- 4. CMY 色调调节 ----
         from strip_processor import apply_cmy_adjustment
@@ -4907,35 +4921,7 @@ class ModelAPI:
             prev_end_x = blk['x_mm'] + blk['w_mm']
             prev_end_y = blk['y_mm']
 
-        # ---- 8. 从喷墨配置读取 GRAB / RELEASE 宏（完全照搬 start_print 第 201-218 行逻辑）----
-        from GCodeGenerator import _expand_macro
-        grab_macro = 'GRAB_INKJET_HEAD'
-        release_macro = 'RELEASE_INKJET_HEAD'
-        try:
-            _config_dir = Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
-            _cfg_name = getattr(self, '_current_inkjet_config', None) or 'MKP standard'
-            _cfg_path = _config_dir / (f'{_cfg_name}.json')
-            if _cfg_path.exists():
-                with open(str(_cfg_path), 'r', encoding='utf-8') as _cf:
-                    _cfg = _json.load(_cf)
-                _ij = _cfg.get('inkjet', {})
-                grab_macro = _ij.get('grab_macro', grab_macro) or grab_macro
-                release_macro = _ij.get('release_macro', release_macro) or release_macro
-        except Exception:
-            pass
-
-        current_z = z_height if z_height > 0.001 else 0.0
-        expanded_grab = _expand_macro(grab_macro, current_z)
-        expanded_release = _expand_macro(release_macro, current_z)
-
-        # 扣留 G1 E 行（平面打印无挤出，直接删除含挤出量的行）
-        def _strip_g1_e(text):
-            return '\n'.join(
-                line for line in text.split('\n')
-                if not re.match(r'^\s*G1\s+.*\bE\s*[\+\-]?\d', line.strip(), re.IGNORECASE)
-            )
-        expanded_grab = _strip_g1_e(expanded_grab)
-        expanded_release = _strip_g1_e(expanded_release)
+        # ---- 8. 喷墨取放已在切片前按当前 Orca 预设展开并校验。----
 
         # ---- 9. 生成 GCode（完全对齐 GCodeGenerator.process_gcode 第 1593-1616 行）----
         travel_feedrate = int(travel_speed * 60)
