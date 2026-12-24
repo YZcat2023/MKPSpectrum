@@ -4,6 +4,8 @@
 // MKP WebUI source labels and zh-CN translations recovered from the pre-edit UI
 // and the saved extraction rows. Native translations take precedence when supplied.
 const labels = {
+ "Pick up": ["Pick up","取头"],
+ "Put back": ["Put back","放回"],
  "- MKP Team": ["- MKP Team", "— MKP 团队"],
  "0 / 0 Layers": ["0 / 0 Layers", "0 / 0 层"],
  "0 Objects": ["0 Objects", "0 个对象"],

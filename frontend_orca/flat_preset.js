@@ -34,28 +34,44 @@ export function createPresetChannel(post, update, timeoutMs = 4000) {
     update(kind, data);
   }
 
+  // Preserve the preset validation contract even when called without the page translator.
+  function message(key, english, chinese, ...args) {
+    if (typeof globalThis.T === 'function') return globalThis.T(key, english, ...args);
+    let i = 0;
+    return chinese.replace(/%s/g, () => String(args[i++]));
+  }
+
   async function inkjetParams() {
     const [machine, process] = await Promise.all([request('machine'), request('process')]);
     if (!machine?.current?.trim() || !process?.current?.trim())
-      throw new Error('未收到完整的 Orca 打印机和工艺预设，请确认预设后重试。');
+      throw new Error(message('mkpweb.side_need_presets',
+        'OrcaSlicer did not return both presets. Check the printer and process presets and try again.',
+        '未收到完整的 Orca 打印机和工艺预设，请确认预设后重试。'));
     const mm = machine.values, pm = process.values;
     function number(values, key) {
       const raw = values['mkp_inkjet_' + key];
       if ((typeof raw !== 'string' && typeof raw !== 'number') ||
           !String(raw).trim() || !Number.isFinite(Number(raw)))
-        throw new Error('Orca 喷墨预设缺少有效参数：' + key);
+        throw new Error(message('mkpweb.need_preset',
+          'Missing or invalid inkjet setting in the OrcaSlicer preset: %s',
+          'Orca 喷墨预设缺少有效参数：%s', key));
       return Number(raw);
     }
-    function macro(key, label) {
+    function macro(key, action) {
       const raw = mm[key];
-      if (typeof raw !== 'string' || !raw.trim())
-        throw new Error('打印机预设「' + machine.current + '」缺少喷墨头' + label + '宏，请先配置。');
+      if (typeof raw !== 'string' || !raw.trim()) {
+        const label = action === 'grab' ? message('Pick up', 'Pick up', '取头') :
+          message('Put back', 'Put back', '放回');
+        throw new Error(message('mkpweb.set_macro',
+          'Set the inkjet head %s macro in printer preset “%s” first.',
+          '打印机预设缺少喷墨头%s宏（%s），请先配置。', label, machine.current));
+      }
       return raw;
     }
     return {
       machine_name: machine.current, process_name: process.current,
-      grab_macro: macro('mkp_grab_inkjet_gcode', '取头'),
-      release_macro: macro('mkp_release_inkjet_gcode', '放回'),
+      grab_macro: macro('mkp_grab_inkjet_gcode', 'grab'),
+      release_macro: macro('mkp_release_inkjet_gcode', 'release'),
       offset: { x: number(mm, 'offset_x'), y: number(mm, 'offset_y') },
       density: number(pm, 'density'), speed: number(pm, 'speed'),
       repeat_count: number(pm, 'repeat'), dry_time: number(pm, 'dry_time'),
