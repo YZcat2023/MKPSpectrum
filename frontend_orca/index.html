@@ -357,7 +357,7 @@
 <span class="transform-title">坐标</span>
 <div class="axis-labels">
 <span class="axis-x">X</span>
-<span class="axis-y" data-mkp-translate="Y">  </span>
+<span class="axis-y">Y</span>
 <span class="axis-z">Z</span>
 </div>
 </div>
@@ -369,7 +369,7 @@
 <input id="scale-y" step="0.01" type="number" value="100.00"/>
 <input id="scale-z" step="0.01" type="number" value="100.00"/>
 </div>
-<span class="row-unit" data-mkp-translate="%">  </span>
+<span class="row-unit">%</span>
 <button class="reset-btn" id="reset-scale" title="还原缩放">
 <svg height="14" viewbox="0 0 24 24" width="14">
 <path d="M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z" fill="currentColor"></path>
@@ -512,7 +512,7 @@
 <input id="flat-size-h" min="1" step="0.1" type="number"/>
 <span class="flat-size-label">X</span>
 <input id="flat-pos-x" max="270" min="0" step="0.1" type="number"/>
-<span class="flat-size-label" data-mkp-translate="Y">  </span>
+<span class="flat-size-label">Y</span>
 <input id="flat-pos-y" max="270" min="0" step="0.1" type="number"/>
 <span class="flat-size-unit">mm</span>
 <button class="flat-size-lock" data-mkp-i18n-title="mkpweb.lock" id="flat-size-lock" title="锁定长宽比">
@@ -571,7 +571,7 @@
 <input id="plotter-size-h" min="0.1" step="0.1" type="number"/>
 <span class="flat-size-label">X</span>
 <input id="plotter-pos-x" max="270" min="0" step="0.1" type="number"/>
-<span class="flat-size-label" data-mkp-translate="Y">  </span>
+<span class="flat-size-label">Y</span>
 <input id="plotter-pos-y" max="270" min="0" step="0.1" type="number"/>
 <span class="flat-size-unit">mm</span>
 <button class="flat-size-lock" data-mkp-i18n-title="mkpweb.lock" id="plotter-size-lock" title="锁定长宽比">
@@ -609,7 +609,7 @@
 <div class="flat-z-group">
 <label class="flat-z-label" data-i18n="mkpweb.power">功率</label>
 <input id="laser-power" max="100" min="1" step="1" type="number" value="100"/>
-<span class="flat-z-unit" data-mkp-translate="%">  </span>
+<span class="flat-z-unit">%</span>
 </div>
 <div class="toolpath-file-info" data-i18n="mkpweb.NOFILE" id="laser-file-info">未打开文件</div>
 <div class="flat-toolbar-actions">
@@ -635,7 +635,7 @@
 <input id="laser-size-h" min="0.1" step="0.1" type="number"/>
 <span class="flat-size-label">X</span>
 <input id="laser-pos-x" max="270" min="0" step="0.1" type="number">
-<span class="flat-size-label" data-mkp-translate="Y">  </span>
+<span class="flat-size-label">Y</span>
 <input id="laser-pos-y" max="270" min="0" step="0.1" type="number">
 <span class="flat-size-unit">mm</span>
 <button class="flat-size-lock" data-mkp-i18n-title="mkpweb.lock" id="laser-size-lock" title="锁定长宽比">
@@ -727,7 +727,7 @@
 <input id="knife-size-h" min="0.1" step="0.1" type="number"/>
 <span class="flat-size-label">X</span>
 <input id="knife-pos-x" max="270" min="0" step="0.1" type="number"/>
-<span class="flat-size-label" data-mkp-translate="Y">  </span>
+<span class="flat-size-label">Y</span>
 <input id="knife-pos-y" max="270" min="0" step="0.1" type="number"/>
 <span class="flat-size-unit">mm</span>
 <button class="flat-size-lock" data-mkp-i18n-title="mkpweb.lock" id="knife-size-lock" title="锁定长宽比">
@@ -1092,7 +1092,7 @@
 <span>沿 X 轴镜像</span>
 </div>
 <div class="context-menu-item" data-action="mirror-y">
-<span class="axis-indicator axis-y" data-mkp-translate="Y">  </span>
+<span class="axis-indicator axis-y">Y</span>
 <span>沿 Y 轴镜像</span>
 </div>
 <div class="context-menu-item" data-action="mirror-z">
@@ -1163,10 +1163,6 @@
 </button>
 </div>
 <div class="dialog-body">
-<div class="settings-section">
-<h4>语言</h4>
-<div class="setting-item">
-<label>界面语言</label>
 <div class="settings-section" data-mkp-standalone-only>
 <h4>语言</h4><div class="setting-item"><label>界面语言</label>
 <div class="custom-select settings-select" id="language-select" data-mkp-standalone-only><div class="select-trigger"><span class="select-value" data-mkp-standalone-only>简体中文</span><svg class="select-arrow" viewBox="0 0 24 24" width="14" height="14"><path fill="currentColor" d="M7 10l5 5 5-5z"/></svg></div><div class="select-options hidden"><div class="select-option selected" data-value="zh-CN">简体中文</div><div class="select-option" data-value="en-US">English</div></div></div>
@@ -1259,6 +1255,7 @@
 <div class="dialog-footer">
 <button class="btn-secondary" id="settings-cancel"><span data-i18n="mkpweb.cancel">取消</span></button>
 <button class="btn-primary" id="settings-apply">应用</button>
+</div>
 </div>
 </div>
 <!-- 关于对话框 -->
@@ -1441,7 +1438,7 @@
 <button class="cmy-reset" data-default="1" data-target="cmy-m" title="复位">↺</button>
 </div>
 <div class="cmy-item">
-<span class="cmy-label cmy-y" data-mkp-translate="Y">  </span>
+<span class="cmy-label cmy-y">Y</span>
 <span class="cmy-desc">黄色出墨</span>
 <input id="cmy-y" max="3" min="0" step="0.01" type="range" value="1"/>
 <span class="cmy-val" id="cmy-y-val">1.00</span>
@@ -1464,7 +1461,7 @@
 </div>
 <div class="cmy-divider"></div>
 <div class="cmy-item">
-<span class="cmy-label cmy-ctr" data-mkp-translate="K">  </span>
+<span class="cmy-label cmy-ctr">K</span>
 <span class="cmy-desc">对比度</span>
 <input id="inkjet-contrast" max="2.0" min="0.5" step="0.1" type="range" value="1.0"/>
 <span class="cmy-val" id="inkjet-contrast-val">1.0</span>

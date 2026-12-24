@@ -44,7 +44,7 @@ export function createPresetChannel(post, update, timeoutMs = 4000) {
   async function inkjetParams() {
     const [machine, process] = await Promise.all([request('machine'), request('process')]);
     if (!machine?.current?.trim() || !process?.current?.trim())
-      throw new Error(message('mkpweb.side_need_presets',
+      throw new Error(message('mkpweb.missing_presets',
         'OrcaSlicer did not return both presets. Check the printer and process presets and try again.',
         '未收到完整的 Orca 打印机和工艺预设，请确认预设后重试。'));
     const mm = machine.values, pm = process.values;

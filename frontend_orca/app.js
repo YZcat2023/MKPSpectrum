@@ -9238,12 +9238,9 @@ updateObjectList() {
     }
 
     t(cn, en, ...args) {
-        // Remember the two authored texts; a packaged static DOM label must round-trip in place.
-        // Source English is the key when a localized term is shared by several screens.
-        const strings=window.ORCA_UI_STRINGS || {};
         if (/^mkpweb\./.test(cn)) return T(cn,en,...args);
-        const native = Object.prototype.hasOwnProperty.call(strings,en);
-        const text = window.__MKP_ORCA ? (native ? T(en,en,...args) : en) : (this.language === 'en-US' ? en : cn);
+        const source = /^zh/i.test(this.language) ? cn : en;
+        const text = window.__MKP_ORCA ? T(en,source) : source;
         return String(text).replace(/%s/g,()=>args.length ? String(args.shift()) : '%s');
     }
 

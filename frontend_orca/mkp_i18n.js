@@ -405,7 +405,7 @@ const labels = {
  "mkpweb.moving_model": ["Move the selected model", "移动所选项"],
  "mkpweb.need_card": ["Outline the calibration card in blue first.", "请先绘制校准卡范围(蓝)"],
  "mkpweb.need_image": ["Add an image first.", "请先添加图片"],
- "mkpweb.need_macro": ["Set the inkjet head %s macro in printer preset “%s” first.", "打印机预设「%s」缺少喷墨头%s宏，请先配置。"],
+ "mkpweb.need_macro": ["Set the inkjet head %s macro in printer preset “%s” first.", "缺少喷墨头%s宏（打印机预设「%s」），请先配置。"],
  "mkpweb.need_patch": ["Now outline the color patch in red.", "请再绘制色块位置(红)"],
  "mkpweb.need_path": ["Open a toolpath file first.", "请先打开一个刀路文件"],
  "mkpweb.need_preset": ["Missing or invalid inkjet setting in the OrcaSlicer preset: %s", "Orca 喷墨预设缺少有效参数：%s"],
@@ -490,7 +490,7 @@ const labels = {
  "mkpweb.send": ["Send and print", "发送打印"],
  "mkpweb.sent_file": ["Uploaded %s to the printer and started printing.", "已上传 %s 到打印机并启动打印。"],
  "mkpweb.series": ["Range", "范围"],
- "mkpweb.set_macro": ["Set the inkjet head %s macro in printer preset “%s” first.", "打印机预设「%s」缺少喷墨头%s宏，请先配置。"],
+ "mkpweb.set_macro": ["Set the inkjet head %s macro in printer preset “%s” first.", "缺少喷墨头%s宏（打印机预设「%s」），请先配置。"],
  "mkpweb.setting_0": ["Language", "语言"],
  "mkpweb.setting_1": ["History", "历史记录"],
  "mkpweb.setting_2": ["Display", "显示"],
@@ -584,7 +584,7 @@ const originals=new WeakMap();
 function T(key,fallback,...parts) {
  const args=parts;
  const k=String(key), table=root.ORCA_UI_STRINGS||{};
- let text=null; if(own.call(table,k) && (root.__MKP_ORCA!==true || table[k]!==undefined)) text=table[k];
+ let text=null; if(own.call(table,k) && typeof table[k]==='string' && table[k].trim()) text=table[k];
  if(text===null && own.call(labels,k)) text=labels[k][zhEnabled?1:0]||fallback;
  if(text===null || text===undefined) text=fallback===undefined?k:fallback;
  const result=String(text);return result.replace(/%s/g,()=>args.length?String(args.shift()):'%s');
