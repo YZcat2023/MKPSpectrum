@@ -498,6 +498,41 @@ import { createPresetChannel } from './flat_preset.js';
     kinds.forEach(function (kind) { post({ mkp: 'preset_save', kind: kind }); });
   }
 
+  // wx.postMessage exists before MkpWebPage::on_loaded starts accepting queries.
+  // Only the native bridge installs __mkpShow, after validating the loaded URL.
+  function startPresetSync() {
+    const embedded = document.documentElement.classList.contains('mkp-embed');
+    const kinds = ['machine', 'process'];
+    let timer, syncing = false, delay = 40;
+    const missing = kind => !state[kind].current || !state[kind].names.length;
+
+    async function sync() {
+      if (syncing) return;
+      clearTimeout(timer);
+      if (embedded && typeof window.__mkpShow !== 'function') {
+        timer = setTimeout(sync, delay);
+        delay = Math.min(1000, delay * 2);
+        return;
+      }
+      syncing = true;
+      const needed = delay < 10000 ? kinds.filter(missing) : kinds;
+      try {
+        await Promise.all((needed.length ? needed : kinds).map(channel.refresh));
+      } finally {
+        syncing = false;
+        // Only re-query missing collections during startup. Keep the ordinary
+        // low-frequency refresh once both collections have arrived.
+        delay = embedded && kinds.some(missing) ? Math.min(10000, Math.max(250, delay * 2)) : 10000;
+        if (!document.hidden) timer = setTimeout(sync, delay);
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) clearTimeout(timer);
+      else sync();
+    });
+    sync();
+  }
+
   // ------------------------------------------------------------------ 启动
   function boot() {
     Object.keys(SCHEMA).forEach(buildPanel);
@@ -515,18 +550,7 @@ import { createPresetChannel } from './flat_preset.js';
         syncResetVisibility(row);
       });
     });
-    ['machine', 'process'].forEach(function (kind) {
-      request(kind);
-    });
-    // 页面切来切去时刷新一下，免得看到别的预设留下的旧值。
-    // 低频刷新即可：每次查询都要把整份预设名列表过一遍 UI 线程，没必要 4 秒一次。
-    setInterval(function () {
-      var page = currentPage();
-      if (!SCHEMA[page]) return;
-      if (document.hidden) return;
-      request('machine');
-      request('process');
-    }, 10000);
+    startPresetSync();
   }
 
   if (document.readyState === 'loading')

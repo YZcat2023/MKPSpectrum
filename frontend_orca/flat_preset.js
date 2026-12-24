@@ -34,6 +34,13 @@ export function createPresetChannel(post, update, timeoutMs = 4000) {
     update(kind, data);
   }
 
+  // A background refresh must not supersede a live print query for that kind.
+  function refresh(kind) {
+    for (const entry of pending.values())
+      if (entry.kind === kind) return Promise.resolve(null);
+    return request(kind);
+  }
+
   // Preserve the preset validation contract even when called without the page translator.
   function message(key, english, chinese, ...args) {
     if (typeof globalThis.T === 'function') return globalThis.T(key, english, ...args);
@@ -83,5 +90,5 @@ export function createPresetChannel(post, update, timeoutMs = 4000) {
     };
   }
 
-  return { request, receive, inkjetParams };
+  return { request, refresh, receive, inkjetParams };
 }
