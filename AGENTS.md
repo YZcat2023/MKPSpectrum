@@ -3,6 +3,7 @@
 ## 访问范围：默认只碰桌面、本项目、永久档案（2026-12-19，项目第一条）
 - 用户没有明确要求时，只访问三处：`C:\Users\Administrator\Desktop`、本项目目录 `D:\MKPSpectrum`、`D:\永久档案`；外加用户 2026-12-18 指定的临时区 `D:\TempFiles`。其它路径一律不列举、不搜索、不读取、不写入。
 - 要碰这三处以外的文件，先说清楚要哪个路径、干什么，得到用户同意再动；不要顺手浏览，也不要为了“看看有没有”去扫盘。
+- 本项目长期只读例外（2026-12-25）：用户允许自由读取 `C:\Users\Administrator\Documents\MKPSpectrum\Temp` 和 `C:\Users\Administrator\.codex` 及各自子目录，不必逐次询问；不扩大写入、清理或其他项目权限。
 - 默认权限自 2026-12-19 起是完全访问（`config.toml` 的 `default_permissions = ":danger-full-access"`），沙盒不再兜底，越界只能靠这条自律。
 
 
