@@ -1,4 +1,4 @@
-"""One whole-layer dot plate tiled into disjoint, full-height MBD passes."""
+"""One whole-layer dot plate tiled into full-height, complementary feathered MBD passes."""
 import numpy as np
 from PIL import Image
 import ctypes as ct
@@ -13,8 +13,14 @@ _core.swath_rows.restype = _int
 _core.swath_width_mm.restype = ct.c_double
 _core.encode.argtypes = [_ptr, _int, _ptr, _int]
 _core.dx.argtypes = [_int, _int]
+_core.feed_rows.restype = _int
+_core.split_rows.argtypes = [_ptr, _int, _int, _int, _int, _int]
+_core.split_rows.restype = None
 ROWS = _core.swath_rows()
+STRIDE = _core.feed_rows()
 HEAD_WIDTH_MM = _core.swath_width_mm()
+STEP_MM = STRIDE * HEAD_WIDTH_MM / ROWS
+OVERLAP_MM = (ROWS - STRIDE) * HEAD_WIDTH_MM / ROWS
 TAIL_MM = 12.0
 
 
@@ -22,7 +28,8 @@ class DotPlate:
     def __init__(self, rgba, bed, density, shear):
         self.ppm = ROWS / HEAD_WIDTH_MM
         self.size = round(bed * self.ppm)
-        self.tops = range(0, self.size, ROWS)
+        extra = (max(0, self.size - ROWS) + STRIDE - 1) // STRIDE
+        self.tops = range(0, 1 + extra * STRIDE, STRIDE)
         px = int(math.copysign(math.floor(abs(shear*self.ppm)+0.5), shear))
         self.shift = np.array([_core.dx(px, row) for row in range(ROWS)])
         self.white = 7
@@ -61,6 +68,8 @@ class DotPlate:
         if hi <= lo:
             return None
         data[lo-start:hi-start] = self.dots[lo-self.top:hi-self.top]
+        _core.split_rows(data.ctypes.data, width, self.left, start,
+                         index > 0, index + 1 < len(self.tops))
         return data
 
     def blocks(self, index, lead, gap=4.0):
@@ -103,7 +112,7 @@ def write_blocks(rgba, directory, bed, lead, density, shear, offset_x, offset_y,
     blocks = []
     strips = 0
     for i in range(len(plate.tops)):
-        y = round(bed - (i + 0.5) * HEAD_WIDTH_MM, 3)
+        y = round(bed - HEAD_WIDTH_MM / 2 - plate.tops[i] / plate.ppm, 3)
         count = len(blocks)
         for x, width, data in plate.blocks(i, lead):
             x, width = round(x, 3), round(width, 3)

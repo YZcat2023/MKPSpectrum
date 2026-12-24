@@ -14,6 +14,19 @@ extern "C" __declspec(dllexport) int plate(const uint8_t *rgb,int w,int h,int bl
 }
 extern "C" __declspec(dllexport) int swath_rows() noexcept { return MBD_STRIP_ROWS; }
 extern "C" __declspec(dllexport) double swath_width_mm() noexcept { return swath_mm; }
+extern "C" __declspec(dllexport) int feed_rows() noexcept { return stride_rows; }
+extern "C" __declspec(dllexport) void split_rows(uint8_t *dots, int width, int left, int top,
+                                                int above, int below) noexcept {
+    for (int offset = 0; offset < overlap_rows; ++offset) {
+        for (int row : {offset, stride_rows + offset}) {
+            if (row < overlap_rows ? !above : !below) continue;
+            auto *line = dots + size_t(row) * width;
+            for (int x = 0; x < width; ++x)
+                if (!owns_dot(left + x, top + row, row, above != 0, below != 0))
+                    line[x] = MBD_WHITE_CLASS;
+        }
+    }
+}
 extern "C" __declspec(dllexport) int dx(int shear,int row) {
     return dot_shift(shear,row,MBD_STRIP_ROWS,0)/2;
 }

@@ -4771,7 +4771,7 @@ class ModelAPI:
         import shutil
         import numpy as np
         from PIL import Image
-        from flat_dot_plate import HEAD_WIDTH_MM, TAIL_MM, write_blocks
+        from flat_dot_plate import HEAD_WIDTH_MM, STEP_MM, OVERLAP_MM, TAIL_MM, write_blocks
         from strip_processor import (
             BED_SIZE_MM, TRAVEL_SPEED_MM_S, TRAVEL_ACCEL_MM_S2, PRINT_SPEED_MM_S,
             HEAD_INITIAL_X_MM, HEAD_INITIAL_Y_MM, BLOCK_LEADIN_MM, _calculate_travel_time,
@@ -4956,7 +4956,7 @@ class ModelAPI:
         gcode_lines.extend([
             f'; Layer: {LAYER_NAME}',
             f'; Strips: {active_strips}, Blocks: {len(all_blocks)}',
-            f'; Head: {HEAD_WIDTH_MM:.3f}mm, Step: {HEAD_WIDTH_MM:.3f}mm, Overlap: 0mm',
+            f'; Head: {HEAD_WIDTH_MM:.3f}mm, Step: {STEP_MM:.4f}mm, Overlap: {OVERLAP_MM:.4f}mm',
             f'; Travel speed: {travel_speed}mm/s, Print speed: {print_speed}mm/s',
             '; ---',
         ])
