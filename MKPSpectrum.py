@@ -4591,9 +4591,67 @@ class ModelAPI:
             traceback.print_exc()
             return {'success': False, 'error': str(e)}
 
-    def planar_strip_preview(self, png_base64):
-        """平面打印预览：保存 Preview/layer_0000.png，调用 generate_blocks_for_layer
-        生成 Segment/_temp/layer_0000/ 下的 MBD 文件（与正常纹理切片完全一致的输出）。
+    def _resolve_inkjet_config_name(self, config_name=None):
+        """当前喷墨配置名：显式参数 > 最近一次加载/保存的配置 > MKP standard。"""
+        name = (config_name or '').strip() if isinstance(config_name, str) else ''
+        if not name:
+            name = getattr(self, '_current_inkjet_config', None) or 'MKP standard'
+        return name
+
+    def _read_inkjet_config(self, config_name=None, inkjet=None):
+        """Read inkjet settings. An inline dict (the Orca preset values) wins over the
+        legacy Printsetting/*.json file, which is only kept as a fallback."""
+        import json as _json
+        import time as _time
+        if isinstance(inkjet, dict) and inkjet:
+            if float(inkjet.get('density') or 1.0) > 1.0:
+                print('[inkjet-config] 浓度超上限(>1.0)，内核已饱和，按 1.0 处理', flush=True)
+            print('[inkjet-config] inline Orca preset: density=%s speed=%s cmy=%s'
+                  % (inkjet.get('density'), inkjet.get('speed'), inkjet.get('cmy')), flush=True)
+            return '<orca-preset>', {'inkjet': dict(inkjet)}
+        name = self._resolve_inkjet_config_name(config_name)
+        cfg = {}
+        try:
+            from pathlib import Path
+            cfg_path = Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting' / (name + '.json')
+            if cfg_path.exists():
+                with open(str(cfg_path), 'r', encoding='utf-8') as cf:
+                    cfg = _json.load(cf) or {}
+                mtime = _time.strftime('%H:%M:%S', _time.localtime(cfg_path.stat().st_mtime))
+            else:
+                mtime = '缺失'
+        except Exception as e:
+            print(f'[喷墨配置] 读取失败（{name}）: {e}')
+            mtime = '读取异常'
+        _ij = (cfg or {}).get('inkjet', {}) or {}
+        print(f'[喷墨配置] 使用 {name}.json (磁盘 mtime {mtime}) '
+              f'density={_ij.get("density")} speed={_ij.get("speed")} '
+              f'cmy={_ij.get("cmy")}')
+        return name, cfg
+
+    def _inkjet_motion_params(self, inkjet_range, config_name=None, inkjet=None):
+        """把喷墨配置翻译成 strip_processor 需要的运动参数；预览和打印共用同一份。"""
+        _name, cfg = self._read_inkjet_config(config_name, inkjet)
+        ij = cfg.get('inkjet', {}) or {}
+        off = ij.get('offset', {}) or {}
+        cmy = ij.get('cmy', {}) or {}
+        density_val = ij.get('density', 0.5)
+        return {
+            'inkjet_range': inkjet_range,
+            'offset_x': float(off.get('x', 0) or 0),
+            'offset_y': float(off.get('y', 0) or 0),
+            'shear_mm': float(ij.get('shear_mm', 0) or 0),
+            'inkjet_density': int(round(min(1.0, max(0.05, float(density_val))) * 100)),  # 内核 blend=100-density，>=1.0 已饱和
+            'cmy_c': float(cmy.get('c', 1.0)),
+            'cmy_m': float(cmy.get('m', 1.0)),
+            'cmy_y': float(cmy.get('y', 1.0)),
+            'cmy_saturation': float(cmy.get('saturation', 0.0)),
+            'cmy_brightness': float(cmy.get('brightness', 0.0)),
+            'contrast': float(ij.get('contrast', 1.0)),
+        }
+
+    def planar_strip_preview(self, png_base64, config_name=None, inkjet=None):
+        """保存平面预览和按发送路径生成的满幅 MBD 文件。
 
         返回 {success, blocks, strips}。
         """
@@ -4601,9 +4659,7 @@ class ModelAPI:
         import io
         import os
         import shutil
-        import glob
         from PIL import Image
-        from strip_processor import generate_blocks_for_layer
 
         # ---- 目录准备 ----
         preview_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Texture/Preview')
@@ -4628,24 +4684,36 @@ class ModelAPI:
         layer_path = os.path.join(preview_dir, 'layer_0000.png')
         img.save(layer_path, compress_level=1)
 
-        # ---- 复用 generate_blocks_for_layer 做条带切割+MBD生成 ----
         layer_dir = os.path.join(segment_temp, '0000')
         os.makedirs(layer_dir, exist_ok=True)
-        result = generate_blocks_for_layer(layer_path, layer_dir)
-
-        if result['blocks'] == 0:
+        printer_result = self.load_printer_settings()
+        printer_settings = printer_result.get('settings', {}) if printer_result.get('success') else {}
+        inkjet_range = printer_settings.get('inkjetRange') or {
+            'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250
+        }
+        # 预览必须和真正打印用同一份配置，否则浓度/剪切/CMY 全是默认值，看着像“配置没生效”。
+        motion = self._inkjet_motion_params(inkjet_range, config_name, inkjet)
+        from flat_dot_plate import write_blocks
+        from strip_processor import BED_SIZE_MM, BLOCK_LEADIN_MM, apply_cmy_adjustment
+        import numpy as np
+        arr = apply_cmy_adjustment(np.array(img), motion['cmy_c'], motion['cmy_m'], motion['cmy_y'],
+                                   motion['cmy_saturation'], motion['cmy_brightness'], motion['contrast'])
+        try:
+            blocks, strips = write_blocks(arr, layer_dir, BED_SIZE_MM, BLOCK_LEADIN_MM,
+                                          motion['inkjet_density'], motion['shear_mm'],
+                                          motion['offset_x'], motion['offset_y'], inkjet_range)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return {'success': False, 'error': str(exc)}
+        if not blocks:
             return {'success': False, 'error': '画布无可打印内容'}
-
-        # 统计条带数（通过 MBD 文件分布推断）
-        mbd_files = sorted(glob.glob(os.path.join(layer_dir, '*.mbd')))
-        total_blocks = len(mbd_files)
+        total_blocks = len(blocks)
 
         print(f'[平面预览] Preview: {layer_path}')
         print(f'[平面预览] Segment: {layer_dir} ({total_blocks} MBD blocks)')
         return {
             'success': True,
             'blocks': total_blocks,
-            'strips': total_blocks,  # generate_blocks_for_layer 不返回 strips，置等于 blocks
+            'strips': strips,
             'preview_dir': preview_dir,
             'segment_dir': layer_dir,
         }
@@ -4681,8 +4749,8 @@ class ModelAPI:
             raise ValueError(f'Orca 预设 {name} 的 print_host 不是有效的 Moonraker 主机')
         return f'[{url.hostname}]' if ':' in url.hostname else url.hostname
 
-    def planar_strip_slice(self, png_base64, z_height=0.0):
-        """平面打印条带切割：完全对齐正常纹理切片流程（alpha渐变、块合并、
+    def planar_strip_slice(self, png_base64, z_height=0.0, config_name=None, inkjet=None):
+        """平面打印条带切割（整层量化、满幅分带、块合并、
         MBRUSH_UPLOAD、MBD转换、_temp.zip打包），作为单层"0000"处理，无擦塔。
 
         参数:
@@ -4703,16 +4771,14 @@ class ModelAPI:
         import shutil
         import numpy as np
         from PIL import Image
+        from flat_dot_plate import HEAD_WIDTH_MM, TAIL_MM, write_blocks
         from strip_processor import (
-            BED_SIZE_MM, HEAD_WIDTH_MM, TRANSITION_MM, TRANSITION_STEP_MM,
-            EFFECTIVE_STEP_MM, TRAVEL_SPEED_MM_S, TRAVEL_ACCEL_MM_S2, PRINT_SPEED_MM_S,
-            HEAD_INITIAL_X_MM, HEAD_INITIAL_Y_MM, BLOCK_LEADIN_MM,
-            _mm_to_px, _px_to_mm, _calculate_travel_time,
-            _build_alpha_gradient, apply_alpha_gradient, apply_shear, find_non_white_blocks,
-            _block_arr_to_mbd,
+            BED_SIZE_MM, TRAVEL_SPEED_MM_S, TRAVEL_ACCEL_MM_S2, PRINT_SPEED_MM_S,
+            HEAD_INITIAL_X_MM, HEAD_INITIAL_Y_MM, BLOCK_LEADIN_MM, _calculate_travel_time,
         )
 
         LAYER_NAME = 'layer_0000'
+        flat_tail_mm = TAIL_MM
 
         # ---- 1. 解码图像 ----
         try:
@@ -4738,6 +4804,13 @@ class ModelAPI:
             s = settings.get('settings', {})
             printer_addr = self._planar_orca_host()
             head_addr = (s.get('headAddress') or '').strip()
+            inkjet_range = s.get('inkjetRange') or {
+                'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250
+            }
+            range_x_min = float(inkjet_range['xMin'])
+            range_x_max = float(inkjet_range['xMax'])
+            range_y_min = float(inkjet_range['yMin'])
+            range_y_max = float(inkjet_range['yMax'])
         except Exception as e:
             return {'success': False, 'error': f'读取设置失败: {e}'}
 
@@ -4759,18 +4832,14 @@ class ModelAPI:
         cmy_brightness = 0.0
         dry_time = 3
         try:
-            from pathlib import Path
-            config_dir = Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
-            cfg_path = config_dir / 'MKP standard.json'
-            if cfg_path.exists():
-                with open(cfg_path, 'r', encoding='utf-8') as cf:
-                    cfg = _json.load(cf)
+            _cfg_name, cfg = self._read_inkjet_config(config_name, inkjet)
+            if cfg:
                 ij = cfg.get('inkjet', {})
                 off = ij.get('offset', {})
                 offset_x = float(off.get('x', 0))
                 offset_y = float(off.get('y', 0))
                 density_val = ij.get('density', 0.5)
-                inkjet_density = int(float(density_val) * 100)
+                inkjet_density = int(round(min(1.0, max(0.05, float(density_val))) * 100))
                 speed_val = ij.get('speed', 20)
                 print_speed = float(speed_val)
                 # 平行四边形剪切补偿（mm），补偿喷头倾斜
@@ -4797,23 +4866,6 @@ class ModelAPI:
         print(f'[平面打印] CMY 调节: C={cmy_c:.2f}, M={cmy_m:.2f}, Y={cmy_y:.2f}, '
               f'Sat={cmy_saturation:+.2f}, Bri={cmy_brightness:+.2f}, Contrast={cmy_contrast:.2f}')
 
-        # ---- 5. 条带参数 ----
-        scale = img_size / BED_SIZE_MM
-        head_width_px = _mm_to_px(HEAD_WIDTH_MM, scale)
-        transition_px = _mm_to_px(TRANSITION_MM, scale)
-        step_px = _mm_to_px(TRANSITION_STEP_MM, scale)
-
-        # 条带数量
-        remaining_mm = BED_SIZE_MM
-        strip_count = 0
-        while remaining_mm > 0.01:
-            remaining_mm -= EFFECTIVE_STEP_MM
-            strip_count += 1
-
-        # 预计算 alpha 渐变
-        std_strip_h = min(int(round(head_width_px)), img_size)
-        alpha_grad = _build_alpha_gradient(std_strip_h, transition_px)
-
         # ---- 5. 临时目录（MBD输出 + GCode临时文件）----
         tmp_dir = tempfile.mkdtemp(prefix='mkp_flat_')
         mbd_dir = os.path.join(tmp_dir, LAYER_NAME)
@@ -4821,118 +4873,14 @@ class ModelAPI:
         os.makedirs(mbd_dir, exist_ok=True)
         # os.makedirs(png_dir, exist_ok=True)
 
-        # ---- 6. 条带切割 + MBD转换 ----
-        all_blocks = []       # 块信息，用于GCode生成
-        block_counter = 0
-        active_strips = 0
-        # composite_strips = []  # 收集条带数据用于加法合成预览
-
-        for s in range(strip_count):
-            strip_top_mm = BED_SIZE_MM - s * EFFECTIVE_STEP_MM
-
-            strip_img_top_px = int(round((BED_SIZE_MM - strip_top_mm) * scale))
-            strip_img_bottom_px = int(round(strip_img_top_px + head_width_px))
-            strip_img_top_px = max(0, strip_img_top_px)
-            strip_img_bottom_px = min(img_size, strip_img_bottom_px)
-
-            if strip_img_bottom_px <= strip_img_top_px:
-                continue
-
-            # 提取条带并应用 alpha 渐变（与 _process_layer_core 一致）
-            strip_arr = full_arr[strip_img_top_px:strip_img_bottom_px, :, :].copy()
-            strip_h = strip_arr.shape[0]
-            grad = alpha_grad if strip_h == std_strip_h else _build_alpha_gradient(
-                strip_h, transition_px)
-            strip_arr = apply_alpha_gradient(strip_arr, grad)
-
-            # # 记录条带数据用于加法合成预览（shear 之前）
-            # composite_strips.append({
-            #     'arr': strip_arr.copy(),
-            #     'top_px': strip_img_top_px,
-            # })
-
-            # # 导出完整条带 PNG（含 alpha 渐变）
-            # strip_png_path = os.path.join(
-            #     png_dir, f'{LAYER_NAME}_strip{s:04d}_top{strip_img_top_px}_btm{strip_img_bottom_px}_mm{strip_top_mm:.1f}-{strip_top_mm - HEAD_WIDTH_MM:.1f}.png')
-            # Image.fromarray(strip_arr, 'RGBA').save(strip_png_path, compress_level=1)
-
-            # 平行四边形剪切变换（补偿喷头倾斜），顶部偏移、底部固定
-            if abs(shear_mm) > 0.001:
-                shear_px = shear_mm * scale
-                strip_arr = apply_shear(strip_arr, shear_px)
-
-            # 找非白块（4mm 间隙合并，与 _process_layer_core 一致）
-            min_gap_px = int(round(_mm_to_px(4.0, scale)))
-            blocks = find_non_white_blocks(strip_arr, min_gap_px)
-            if not blocks:
-                continue
-
-            active_strips += 1
-            strip_center_y_mm = strip_top_mm - HEAD_WIDTH_MM / 2.0
-
-            for x_start_px, x_end_px in blocks:
-                x_start_px = max(0, int(x_start_px))
-                x_end_px = min(strip_arr.shape[1], int(x_end_px))
-
-                # MBD块：带 leadin 空白引导（与 generate_blocks_for_layer 一致）
-                leadin_px = int(round(_mm_to_px(BLOCK_LEADIN_MM, scale)))
-                x_block_start_px = max(0, x_start_px - leadin_px)
-                if x_block_start_px < x_start_px:
-                    pad_w = x_start_px - x_block_start_px
-                    core_arr = strip_arr[:, x_start_px:x_end_px, :]
-                    white_pad = np.ones(
-                        (core_arr.shape[0], pad_w, 4), dtype=np.uint8) * 255
-                    block_arr = np.concatenate([white_pad, core_arr], axis=1)
-                else:
-                    block_arr = strip_arr[:, x_start_px:x_end_px, :]
-
-                mbd_name = f'{block_counter:05d}.mbd'
-                mbd_path = os.path.join(mbd_dir, mbd_name)
-
-                # PNG → MBD 转换
-                try:
-                    _block_arr_to_mbd(block_arr, mbd_path, inkjet_density)
-                except Exception as e:
-                    print(f'[平面打印] MBD 转换失败 ({mbd_name}): {e}')
-                    # 继续处理其他块，不阻塞整个流程
-
-                # # 导出块 PNG（调试用）
-                # block_png_name = f'{block_counter:05d}.png'
-                # block_png_path = os.path.join(png_dir, block_png_name)
-                # Image.fromarray(block_arr, 'RGBA').save(block_png_path, compress_level=1)
-
-                # 记录块信息（GCode 用未填充的坐标）
-                x_mm = _px_to_mm(x_start_px, scale)
-                w_mm = _px_to_mm(x_end_px - x_start_px, scale)
-
-                all_blocks.append({
-                    'x_mm': round(x_mm, 3),
-                    'y_mm': round(strip_center_y_mm, 3),
-                    'w_mm': round(w_mm, 3),
-                    'file': mbd_name,
-                })
-                block_counter += 1
-
-        # # ---- 6.5 加法混合合成预览 ----
-        # # sRGB "over" 合成在重叠区会偏浅（α=128+128→192，仅75%），
-        # # 这里用加法混合模拟物理墨量叠加，供视觉检查条带接缝质量。
-        # if composite_strips:
-        #     can_w = full_arr.shape[1]
-        #     composite_rgb = np.ones((img_size, can_w, 3), dtype=np.float64) * 255.0
-        #     for sd in composite_strips:
-        #         arr = sd['arr']
-        #         top = sd['top_px']
-        #         h, w = arr.shape[0], arr.shape[1]
-        #         rgb = arr[:, :, :3].astype(np.float64)
-        #         alpha = arr[:, :, 3].astype(np.float64) / 255.0
-        #         for c in range(3):
-        #             composite_rgb[top:top+h, :w, c] += rgb[:, :, c] * alpha
-        #     composite_rgb = np.clip(composite_rgb, 0, 255).astype(np.uint8)
-        #     composite_png_path = os.path.join(
-        #         png_dir, f'{LAYER_NAME}_composite.png')
-        #     Image.fromarray(composite_rgb, 'RGB').save(composite_png_path, compress_level=1)
-        #     del composite_rgb, composite_strips
-
+        try:
+            all_blocks, active_strips = write_blocks(
+                full_arr, mbd_dir, BED_SIZE_MM, BLOCK_LEADIN_MM,
+                inkjet_density, shear_mm, offset_x, offset_y, inkjet_range)
+        except (ValueError, RuntimeError, OSError) as exc:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            return {'success': False, 'error': str(exc)}
+        block_counter = len(all_blocks)
         if not all_blocks:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {'success': False, 'error': '画布无可打印内容'}
@@ -5008,7 +4956,7 @@ class ModelAPI:
         gcode_lines.extend([
             f'; Layer: {LAYER_NAME}',
             f'; Strips: {active_strips}, Blocks: {len(all_blocks)}',
-            f'; Head: {HEAD_WIDTH_MM}mm, Transition: {TRANSITION_MM}mm',
+            f'; Head: {HEAD_WIDTH_MM:.3f}mm, Step: {HEAD_WIDTH_MM:.3f}mm, Overlap: 0mm',
             f'; Travel speed: {travel_speed}mm/s, Print speed: {print_speed}mm/s',
             '; ---',
         ])
@@ -5029,9 +4977,15 @@ class ModelAPI:
             x_end = blk['x_mm'] + blk['w_mm'] + offset_x
             y_pos = blk['y_mm'] + offset_y
 
-            # X+ 延伸 10mm（不超过热床，与 _process_layer_core 一致）
-            if not (x_end <= BED_SIZE_MM < x_end + 10.0):
-                x_end += 10.0
+            # Extra blank runout keeps deceleration away from the final firing rows.
+            if not (x_end <= BED_SIZE_MM < x_end + flat_tail_mm):
+                x_end += flat_tail_mm
+
+            if (x_start < range_x_min or x_end > range_x_max or
+                    y_pos < range_y_min or y_pos > range_y_max):
+                print(f'[喷墨范围] 阻止平面打印GCode: '
+                      f'X={x_start:.3f}-{x_end:.3f}, Y={y_pos:.3f}')
+                continue
 
             gcode_lines.append(
                 f'G1 X{x_start:.3f} Y{y_pos:.3f} F{travel_feedrate}'

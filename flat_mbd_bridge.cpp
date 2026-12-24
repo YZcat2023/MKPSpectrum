@@ -12,12 +12,8 @@ extern "C" __declspec(dllexport) int plate(const uint8_t *rgb,int w,int h,int bl
         return 1;
     } catch(...) {return 0;}
 }
-extern "C" __declspec(dllexport) void split_rows(uint8_t *buf,int width,int left,int bottom,int span,int upper) {
-    for(int r=0;r<span;++r)
-        for(int x=0;x<width;++x)
-            if(dot_enters(left+x,bottom+span-1-r,span-1-r,span)!=bool(upper))
-                buf[size_t(r)*width+x]=MBD_WHITE_CLASS;
-}
+extern "C" __declspec(dllexport) int swath_rows() noexcept { return MBD_STRIP_ROWS; }
+extern "C" __declspec(dllexport) double swath_width_mm() noexcept { return swath_mm; }
 extern "C" __declspec(dllexport) int dx(int shear,int row) {
     return dot_shift(shear,row,MBD_STRIP_ROWS,0)/2;
 }

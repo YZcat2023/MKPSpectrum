@@ -1,4 +1,4 @@
-"""Flat print: dither once in plate coordinates, then apportion whole dots."""
+"""One whole-layer dot plate tiled into disjoint, full-height MBD passes."""
 import numpy as np
 from PIL import Image
 import ctypes as ct
@@ -9,18 +9,20 @@ _core = ct.CDLL(str(Path(__file__).with_name("flat_mbd_v1.dll")))
 _ptr = ct.c_void_p
 _int = ct.c_int
 _core.plate.argtypes = [_ptr, _int, _int, _int, _ptr]
-_core.split_rows.argtypes = [_ptr] + [_int]*5
-_core.split_rows.restype = None
+_core.swath_rows.restype = _int
+_core.swath_width_mm.restype = ct.c_double
 _core.encode.argtypes = [_ptr, _int, _ptr, _int]
 _core.dx.argtypes = [_int, _int]
-ROWS = 684
+ROWS = _core.swath_rows()
+HEAD_WIDTH_MM = _core.swath_width_mm()
+TAIL_MM = 12.0
 
 
 class DotPlate:
-    def __init__(self, rgba, bed, head, step, density, shear, count):
-        self.ppm = ROWS / head
+    def __init__(self, rgba, bed, density, shear):
+        self.ppm = ROWS / HEAD_WIDTH_MM
         self.size = round(bed * self.ppm)
-        self.tops = [round(i * step * self.ppm) for i in range(count)]
+        self.tops = range(0, self.size, ROWS)
         px = int(math.copysign(math.floor(abs(shear*self.ppm)+0.5), shear))
         self.shift = np.array([_core.dx(px, row) for row in range(ROWS)])
         self.white = 7
@@ -59,17 +61,6 @@ class DotPlate:
         if hi <= lo:
             return None
         data[lo-start:hi-start] = self.dots[lo-self.top:hi-self.top]
-        for pair in (index-1,index):
-            if pair < 0 or pair+1 >= len(self.tops):
-                continue
-            y = self.tops[pair+1]
-            span = self.tops[pair]+ROWS-y
-            if span <= 0:
-                continue
-            # Both neighbours regenerate the same decision for each global dot.
-            view = data[y-start:y-start+span]
-            _core.split_rows(view.ctypes.data, width, self.left, self.size-y-span,
-                             span, int(index == pair))
         return data
 
     def blocks(self, index, lead, gap=4.0):
@@ -104,3 +95,26 @@ class DotPlate:
         if not n:
             raise RuntimeError("Orca MBD packing failed")
         return out.raw[:n]
+
+
+def write_blocks(rgba, directory, bed, lead, density, shear, offset_x, offset_y, bounds):
+    """Preview and upload use the same MBD files, path extents and block numbers."""
+    plate = DotPlate(rgba, bed, density, shear)
+    blocks = []
+    strips = 0
+    for i in range(len(plate.tops)):
+        y = round(bed - (i + 0.5) * HEAD_WIDTH_MM, 3)
+        count = len(blocks)
+        for x, width, data in plate.blocks(i, lead):
+            x, width = round(x, 3), round(width, 3)
+            end = x + width + offset_x
+            if not (end <= bed < end + TAIL_MM):
+                end += TAIL_MM
+            if not (bounds['xMin'] <= x + offset_x and end <= bounds['xMax']
+                    and bounds['yMin'] <= y + offset_y <= bounds['yMax']):
+                raise ValueError(f'条带 {i+1} 超出喷墨范围：X {x+offset_x:.3f}–{end:.3f}，Y {y+offset_y:.3f}，请调整图案位置')
+            name = f'{len(blocks):05d}.mbd'
+            (Path(directory) / name).write_bytes(plate.encode(data))
+            blocks.append(dict(x_mm=x, w_mm=width, y_mm=y, file=name))
+        strips += int(len(blocks) != count)
+    return blocks, strips
