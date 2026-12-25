@@ -199,11 +199,11 @@ class DeviceTests(unittest.TestCase):
         self.h.restore(self.cmd)
         self.assertEqual(self.pos, [85., 160., 112.9])
         self.h.remove(self.cmd)
-        self.assertEqual(self.pos[2], 200)  # park bed like PRINT_END
+        self.assertEqual(self.pos[2], 133)  # match measured U1 end-of-print position
         self.assertEqual(self.h.phase, 'remove')
         before_confirm = list(self.moves)
         self.send('ok')
-        self.assertEqual(self.pos[2], 200)  # do not approach dock before user clears
+        self.assertEqual(self.pos[2], 133)  # do not approach dock before user clears
         self.assertEqual(self.h.phase, 'returning')
         self.assertEqual(self.moves[:len(before_confirm)], before_confirm)
         self.mounted = False

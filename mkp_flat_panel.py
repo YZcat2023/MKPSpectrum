@@ -2,6 +2,8 @@
 import array
 import json
 import mmap
+import os
+import signal
 from pathlib import Path
 import socket
 import sys
@@ -198,7 +200,35 @@ def ensure_visible(fb, gesture, power=POWER):
     return False
 
 
-def screen(channel):
+def _pause_native_gui():
+    """Temporarily stop the stock GUI framebuffer painter while the modal is up."""
+    paused = []
+    try:
+        for entry in os.listdir('/proc'):
+            if not entry.isdigit():
+                continue
+            try:
+                raw = Path('/proc', entry, 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='ignore').strip()
+                if raw == '/usr/bin/gui':
+                    pid = int(entry)
+                    os.kill(pid, signal.SIGSTOP)
+                    paused.append(pid)
+            except (OSError, ValueError):
+                continue
+    except OSError:
+        pass
+    return paused
+
+
+def _resume_native_gui(paused):
+    for pid in paused:
+        try:
+            os.kill(pid, signal.SIGCONT)
+        except OSError:
+            pass
+
+
+def _screen_owned(channel):
     import fcntl
     import numpy as np
     phase, xyz = json.loads(channel.recv(512))
@@ -258,6 +288,14 @@ def screen(channel):
             finally:
                 pixels[:] = background
                 del pixels
+
+
+def screen(channel):
+    native_gui = _pause_native_gui()
+    try:
+        _screen_owned(channel)
+    finally:
+        _resume_native_gui(native_gui)
 
 
 if __name__ == '__main__':

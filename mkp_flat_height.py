@@ -11,8 +11,8 @@ import time
 
 PANEL = Path(__file__).with_name('mkp_flat_panel.py')
 CLEARANCE = 133.0
-# U1 PRINT_END lowers the platform to G-code Z=200 from low printing heights.
-END_Z = 200.0
+# U1 end-of-print position measured by the user: G-code Z=133.
+END_Z = 133.0
 # U1 flat inkjet envelope, narrower than the mechanical travel limits.
 LIMITS = ((10., 260.), (70., 250.), (62., 122.9))
 GATES = ('clear', 'adjust', 'remove', 'fault', 'home', 'move')
