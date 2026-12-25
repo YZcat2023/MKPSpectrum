@@ -9,13 +9,37 @@ import tempfile
 
 STOP_FIRST = '已拦截操作。请先停止任务，确认电机已释放后再检查喷墨头。请勿强行移动打印头。'
 AFTER_RELEASE = '已拦截操作。请确保打印头位于左下角，喷墨头已归位。确认后点击“好的”。'
+START_RELEASE = '打印已暂停。请确保打印头位于左下角，喷墨头已归位。双手离开运动区域后，点击“好的”继续打印。'
+SCREEN_TEXT = {
+    'zh-CN': {
+        97: ('请检查打印头和喷墨头是否归位', START_RELEASE),
+        98: ('请先停止任务，请勿移动打印头', STOP_FIRST),
+        99: ('请检查打印头和喷墨头是否归位', AFTER_RELEASE),
+    },
+    'en-GB': {
+        97: ('Check the print head and inkjet head',
+             'Print paused. Make sure the print head is in the lower-left corner '
+             'and the inkjet head is docked. Keep your hands clear and tap OK to resume printing.'),
+        98: ('Stop the job before moving the print head',
+             'Wait until the motors are released before checking the inkjet head. '
+             'Do not force the print head.'),
+        99: ('Check the print head and inkjet head',
+             'Make sure the print head is in the lower-left corner and the inkjet head is docked. '
+             'Then tap OK.'),
+    },
+}
 GUI_LOG = '/home/lava/printer_data/logs/gui.log'
 # The factory GUI logs the button callback separately from window destruction.
 # Only consume new callbacks for the inspection dialog, never UI Ready: 0.
 CLICK = re.compile(
     rb'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \(:\s*\d+\) '
     rb'<Controller Exception> \{on_exception_dialog_ok_cancel\} '
-    rb'exception dialog clicked:\d+, exception id:522, index:0, code:99\r?')
+    rb'exception dialog clicked:(\d+), exception id:522, index:0, code:(97|99)\r?')
+SHOWN = re.compile(
+    rb'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \(:\s*\d+\) '
+    rb'<Controller Exception> \{show_exception_dialog\} success: 1 (.*)')
+START_DIALOGS = tuple(('title：%s detail：%s' % texts[97]).encode()
+                      for texts in SCREEN_TEXT.values())
 IDLE = ('standby', 'cancelled', 'complete', 'error')
 START = ('SDCARD_PRINT_FILE', 'SDCARD_PRINT_FILE_WITH_PARAMETERS')
 RESUME = ('RESUME', 'RESUME_BASE', 'M24')
@@ -30,6 +54,7 @@ class InkGuard:
             raise config.error('state_file must be absolute')
         self._mkp_active = False
         self._mkp_pending = self._mkp_cursor = self._mkp_held_file = None
+        self._mkp_resume_shown = False
         self._mkp_waiting_pause = False
         self._mkp_need_home = False
         self._mkp_gcode = self._mkp_printer.lookup_object('gcode')
@@ -44,6 +69,7 @@ class InkGuard:
         self._mkp_pause = self._mkp_printer.lookup_object('pause_resume')
         # Klipper treats every attribute named stats as a periodic callback.
         self._mkp_print_stats = self._mkp_printer.lookup_object('print_stats')
+        self._mkp_machine = self._mkp_printer.lookup_object('machine_state_manager')
         self._mkp_tool = self._mkp_printer.lookup_object('toolhead')
         self._mkp_motors = self._mkp_printer.lookup_object('stepper_enable')
         self._mkp_exceptions = self._mkp_printer.lookup_object('exception_manager')
@@ -60,6 +86,7 @@ class InkGuard:
 
     def _reset(self, *args):
         self._mkp_pending = self._mkp_cursor = self._mkp_held_file = None
+        self._mkp_resume_shown = False
         self._mkp_active = self._mkp_waiting_pause = self._mkp_need_home = False
         self._mkp_reactor.update_timer(self._mkp_timer, self._mkp_reactor.NEVER)
 
@@ -91,18 +118,7 @@ class InkGuard:
         self.CHECK(cmd)
         if entry in RESUME:
             if self._mkp_held_file is not None:
-                # This is a paused file before line 1. INNER_RESUME would home,
-                # pick up a tool and purge despite there being no print position.
-                if (self._mkp_sd.current_file is not self._mkp_held_file or self._mkp_sd.file_position != 0
-                        or self._state() != 'paused' or not self._mkp_pause.sd_paused
-                        or not self._mkp_pause.is_paused or self._mkp_sd.is_active()):
-                    raise cmd.error('暂停任务已改变，请重新检查。', action='pause',
-                                    level=2, proactive_report=0)
-                base = self._mkp_gcode.create_gcode_command(
-                    'RESUME_BASE', 'RESUME_BASE MOVE=0', {'MOVE': '0'})
-                self._mkp_pause.cmd_RESUME_BASE(base)
-                self._mkp_held_file = None
-                return
+                return self._resume_start(cmd)
             if self._mkp_need_home:
                 axes = self._mkp_tool.get_status(self._mkp_reactor.monotonic())['homed_axes']
                 if not set('xyz').issubset(axes):
@@ -110,6 +126,28 @@ class InkGuard:
                                     action='pause', level=2, proactive_report=0)
                 self._mkp_need_home = False
         return run(cmd)
+
+    def _check_start(self, cmd):
+        machine = self._mkp_machine.get_status()
+        if (self._mkp_held_file is None
+                or self._mkp_sd.current_file is not self._mkp_held_file
+                or self._mkp_sd.file_position != 0 or self._mkp_sd.is_active()
+                or self._state() != 'paused' or not self._mkp_pause.sd_paused
+                or not self._mkp_pause.is_paused or self._mkp_need_home
+                or self._mkp_printer.get_state_message()[1] != 'ready'
+                or str(machine['main_state']) != 'PRINTING'
+                or str(machine['action_code']) != 'IDLE'):
+            raise cmd.error('暂停任务或设备状态已改变，请重新检查。', action='pause',
+                            level=2, proactive_report=0)
+
+    def _resume_start(self, cmd):
+        # Nothing has printed yet. Do not run INNER_RESUME's home, pickup or purge.
+        self._check_start(cmd)
+        self.CHECK(cmd)
+        base = self._mkp_gcode.create_gcode_command(
+            'RESUME_BASE', 'RESUME_BASE MOVE=0', {'MOVE': '0'})
+        self._mkp_pause.cmd_RESUME_BASE(base)
+        self._mkp_held_file = None
 
     def _hold_start(self, run, cmd):
         # U1 starts by queuing virtual_sdcard.work_handler on the same reactor.
@@ -167,6 +205,7 @@ class InkGuard:
         newdev, newino, end = self._log_position()
         if (newdev, newino) != (dev, ino) or end < pos:
             # Do not replay old lines after rotation/truncation.
+            self._mkp_resume_shown = False
             self._mkp_cursor = newdev, newino, end
             return False
         if end == pos:
@@ -182,7 +221,20 @@ class InkGuard:
             self._mkp_cursor = dev, ino, pos + len(chunk)
             return False
         self._mkp_cursor = dev, ino, pos + size
-        return any(CLICK.fullmatch(line) for line in chunk[:size].split(b'\n'))
+        for line in chunk[:size].split(b'\n'):
+            shown = SHOWN.fullmatch(line)
+            if shown:
+                self._mkp_resume_shown = shown[1].rstrip(b'\r') in START_DIALOGS
+                continue
+            click = CLICK.fullmatch(line)
+            if not click:
+                continue
+            if self._mkp_held_file is None:
+                if click[2] == b'99':
+                    return True
+            elif self._mkp_resume_shown and click.groups() == (b'0', b'97'):
+                return True
+        return False
 
     def _poll(self, eventtime):
         if not self._mkp_waiting_pause and not self._mkp_pending:
@@ -195,7 +247,7 @@ class InkGuard:
                     self._mkp_waiting_pause = False
                     self._alert()
                 if self._mkp_pending and self._mkp_cursor and self._screen_clicked():
-                    self._confirm(self._mkp_gcode)
+                    self._confirm(self._mkp_gcode, touchscreen=True)
                     logging.info('MKP ink guard: inspection confirmed on U1 touchscreen')
         except Exception:
             logging.exception('MKP inspection not confirmed; keeping interlock')
@@ -216,6 +268,7 @@ class InkGuard:
                 if self._stopped() and self._released():
                     if self._mkp_pending is None:
                         self._mkp_pending = os.urandom(12).hex()
+                        self._mkp_resume_shown = False
                     message = AFTER_RELEASE
                     if self._mkp_cursor is None:
                         try:
@@ -233,8 +286,11 @@ class InkGuard:
             self._mkp_gcode.respond_raw('// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=' + self._mkp_pending + '|warning')
         self._mkp_gcode.respond_raw('// action:prompt_show')
         # A UI notification is independent of the SD worker's error action.
+        code = 99 if self._mkp_pending else 98
+        if self._mkp_pending and self._mkp_held_file is not None:
+            code, message = 97, START_RELEASE
         self._mkp_exceptions.raise_exception_async(
-            522, 0, 99 if self._mkp_pending else 98, message, oneshot=1, level=3, action='none')
+            522, 0, code, message, oneshot=1, level=3, action='none')
 
     @staticmethod
     def encode(state):
@@ -282,14 +338,21 @@ class InkGuard:
                             level=2, proactive_report=0)
         self._confirm(cmd)
 
-    def _confirm(self, cmd):
+    def _confirm(self, cmd, touchscreen=False):
         if not self._mkp_pending or not self._stopped() or not self._released():
             raise cmd.error('请等待暂停并释放电机。', action='pause',
                             level=2, proactive_report=0)
+        resume = touchscreen and self._mkp_held_file is not None
+        if resume:
+            self._check_start(cmd)
         self._mkp_active = False
         self.save(cmd, 'docked')
         self._mkp_pending = self._mkp_cursor = None
+        self._mkp_resume_shown = False
         self._mkp_gcode.respond_raw('// action:prompt_end')
+        if resume:
+            self._resume_start(cmd)
+            logging.info('MKP ink guard: resuming inspected job at byte zero')
 
 
 def load_config(config):
