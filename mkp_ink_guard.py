@@ -18,7 +18,7 @@ class InkGuard:
 
     def install(self):
         # Reject SD start and resume before dispatch to the original handler.
-        for name in ('SDCARD_PRINT_FILE', 'M24', 'RESUME'):
+        for name in ('SDCARD_PRINT_FILE', 'M24', 'RESUME', 'G28'):
             original = self.gcode.register_command(name, None)
             if original is not None:
                 def guarded(cmd, run=original):
@@ -40,7 +40,11 @@ class InkGuard:
                     return
         except OSError:
             pass
-        raise cmd.error('Print blocked: inspect and dock inkjet head; check guard JSON')
+        message = '已阻止操作：无法确认喷墨头已归还。请检查滑车和停靠位，确认喷墨头已停靠后再解除锁定。'
+        self.gcode.respond_raw("// action:prompt_begin 喷墨头安全检查")
+        self.gcode.respond_raw("// action:prompt_text " + message)
+        self.gcode.respond_raw("// action:prompt_show")
+        raise cmd.error(message)
 
     @staticmethod
     def encode(state):
