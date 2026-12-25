@@ -17,18 +17,25 @@ GCodes_Dir = "/home/lava/printer_data/gcodes"
 BOUNDARY = "----Mb"
 
 
+class _MbrushUnavailable(Exception):
+    """Expected hardware/network outage; never let it shut Klipper down."""
+
+
 def _mbrush_api(host, cmd, **params):
     """GET mBrush CGI 接口，返回解析后的 JSON"""
     qs = "&".join([f"{k}={v}" for k, v in params.items()])
     url = f"/cgi-bin/cmd?cmd={cmd}"
     if qs:
         url += "&" + qs
-    conn = http.client.HTTPConnection(host, 80, timeout=10)
-    conn.request("GET", url)
-    resp = conn.getresponse()
-    body = resp.read()
-    conn.close()
-    return json.loads(body)
+    try:
+        conn = http.client.HTTPConnection(host, 80, timeout=10)
+        conn.request("GET", url)
+        resp = conn.getresponse()
+        body = resp.read()
+        conn.close()
+        return json.loads(body)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _MbrushUnavailable("%s: %s" % (cmd, exc)) from exc
 
 
 def _mbrush_post_mbd(host, file_path):
@@ -44,11 +51,14 @@ def _mbrush_post_mbd(host, file_path):
     ).encode() + data + f"\r\n--{BOUNDARY}--\r\n".encode()
 
     headers = {"Content-Type": f"multipart/form-data; boundary={BOUNDARY}"}
-    conn = http.client.HTTPConnection(host, 80, timeout=30)
-    conn.request("POST", "/cgi-bin/upload", body=body, headers=headers)
-    resp = conn.getresponse()
-    result = json.loads(resp.read())
-    conn.close()
+    try:
+        conn = http.client.HTTPConnection(host, 80, timeout=30)
+        conn.request("POST", "/cgi-bin/upload", body=body, headers=headers)
+        resp = conn.getresponse()
+        result = json.loads(resp.read())
+        conn.close()
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _MbrushUnavailable("upload: %s" % exc) from exc
     return result.get("status") == "ok"
 
 
@@ -124,9 +134,7 @@ class ShellCommand:
         _time.sleep(0.3)
 
         if not _mbrush_post_mbd(host, full_path):
-            raise self.gcode.error(
-                "mbrush_upload: POST failed for %s" % rel_path
-            )
+            raise _MbrushUnavailable("POST failed for %s" % rel_path)
 
         _mbrush_api(host, "sync")
         _time.sleep(0.3)
@@ -191,9 +199,53 @@ class ShellCommand:
         "clean_gcode": "_builtin_clean_gcode",
     }
 
+    _NETWORK_BUILTINS = ("mbrush_upload", "mbrush_flush", "mbrush_encoder")
+
+    def _recover_mbrush_fault(self, exc):
+        """Ask the flat-job touchscreen to wait for a user hardware check.
+
+        The SD job remains at the current command and is never resumed into
+        motion until the user explicitly taps retry and the upload succeeds.
+        """
+        self._respond("mbrush unavailable: %s" % exc)
+        try:
+            flat = self.printer.lookup_object("mkp_flat_height", None)
+        except Exception:
+            flat = None
+        if flat is None or not hasattr(flat, "raise_fault") or not flat.raise_fault("connection"):
+            return "unsupported"
+        reactor = self.printer.get_reactor()
+        while True:
+            ack = flat.take_fault_ack()
+            if ack is not None:
+                break
+            if flat.phase != "fault" or flat.job is None:
+                return "cancelled"
+            reactor.pause(reactor.monotonic() + 0.05)
+        if ack == "retry":
+            self._respond("retry: user checked inkjet power and connection")
+            return "retry"
+        return "abort"
+
     def _cmd_builtin(self, params):
         name = self._BUILTIN[self.name]
-        getattr(self, name)(params)
+        run = getattr(self, name)
+        if self.name not in self._NETWORK_BUILTINS:
+            run(params)
+            return
+        while True:
+            try:
+                run(params)
+                return
+            except _MbrushUnavailable as exc:
+                action = self._recover_mbrush_fault(exc)
+                if action == "retry":
+                    continue
+                if action == "cancelled":
+                    return
+                raise self.gcode.error(
+                    "mbrush_%s: inkjet head unavailable" % self.name.split("_", 1)[1]
+                ) from exc
 
     # --------------- normal shell command ---------------
     def _cmd_run_shell(self, params):
