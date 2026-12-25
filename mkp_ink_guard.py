@@ -63,7 +63,8 @@ class InkGuard:
         if self.pending:
             self.gcode.respond_raw("// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=" + self.pending + "|warning")
         self.gcode.respond_raw("// action:prompt_show")
-        raise cmd.error(message)
+        # U1 GUI: exception_zh-CN.json maps 0522-0000-0098 to the ink dock warning.
+        raise cmd.error(message, id=522, index=0, code=98)
 
     @staticmethod
     def encode(state):
