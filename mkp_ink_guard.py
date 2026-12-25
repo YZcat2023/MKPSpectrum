@@ -19,7 +19,10 @@ class InkGuard:
 
     def install(self):
         # Reject SD start and resume before dispatch to the original handler.
-        for name in ('SDCARD_PRINT_FILE', 'M24', 'RESUME', 'G28'):
+        for name in ('SDCARD_PRINT_FILE', 'M24', 'RESUME', 'G28',
+                     'SENSORLESS_HOME_X', 'SENSORLESS_HOME_Y', 'SENSORLESS_HOME_Z',
+                     '_HOMING_PRECISE_COREXY_ADVANCED', 'HOMING_PRECISE_COREXY_ADVANCED',
+                     'HOMING_PRECISE_COREXY'):
             original = self.gcode.register_command(name, None)
             if original is not None:
                 def guarded(cmd, run=original):
