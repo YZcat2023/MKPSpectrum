@@ -4,6 +4,12 @@ import os
 import tempfile
 
 
+# U1 exception_zh-CN.json: 0522-0000-0098 is safe even before motor release.
+# Only 0522-0000-0099 may instruct the operator to move the carriage.
+STOP_FIRST = '已拦截操作。请先停止任务，确认电机已释放后再检查喷墨头。请勿强行移动打印头。'
+AFTER_RELEASE = '已拦截操作。请检查喷墨头是否仍在抓取器上，并手动将打印头移动到左下角，然后点击“好的”并继续打印。'
+
+
 class InkGuard:
     def __init__(self, config):
         self.printer = config.get_printer()
@@ -48,23 +54,28 @@ class InkGuard:
         status = stats.get_status(self.printer.get_reactor().monotonic())
         idle = status['state'] in ('standby', 'cancelled', 'complete', 'error')
         self.pending = None
-        message = '已阻止操作：请检查滑车，确认喷墨头已放回停靠位。'
+        message = STOP_FIRST
         if idle:
             try:
+                toolhead = self.printer.lookup_object('toolhead')
+                toolhead.wait_moves()
                 self.gcode.run_script_from_command('M84')
+                toolhead.wait_moves()
+                now = self.printer.get_reactor().monotonic()
+                motors = self.printer.lookup_object('stepper_enable').get_status(now)['steppers']
+                if (all(motors.get(axis) is False for axis in ('stepper_x', 'stepper_y', 'stepper_z'))
+                        and all(enabled is False for enabled in motors.values())
+                        and stats.get_status(now)['state'] in ('standby', 'cancelled', 'complete', 'error')):
+                    self.pending = os.urandom(12).hex()
+                    message = AFTER_RELEASE
             except Exception as exc:
-                raise cmd.error(message + ' 电机关闭失败：' + str(exc))
-            self.pending = os.urandom(12).hex()
-            message += '已执行 M84。确认停靠后点击“好的”复位安全记录，随后请重新归零。'
-        else:
-            message += '请先停止任务，再重新检查。'
+                message += ' 无法确认电机已释放：' + str(exc)
         self.gcode.respond_raw("// action:prompt_begin MKPSpectrum 喷墨头安全警告")
         self.gcode.respond_raw("// action:prompt_text " + message)
         if self.pending:
             self.gcode.respond_raw("// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=" + self.pending + "|warning")
         self.gcode.respond_raw("// action:prompt_show")
-        # U1 GUI: exception_zh-CN.json maps 0522-0000-0098 to the ink dock warning.
-        raise cmd.error(message, id=522, index=0, code=98)
+        raise cmd.error(message, id=522, index=0, code=99 if self.pending else 98)
 
     @staticmethod
     def encode(state):
