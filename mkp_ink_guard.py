@@ -1,94 +1,253 @@
-# Klipper extra: [mkp_ink_guard] with an absolute state_file on persistent storage.
+# Snapmaker U1 Klipper extra. Keep the SD job selected pending inspection.
 import json
+import logging
 import os
+import re
+import stat
 import tempfile
 
 
-# U1 exception_zh-CN.json: 0522-0000-0098 is safe even before motor release.
-# Only 0522-0000-0099 may instruct the operator to move the carriage.
 STOP_FIRST = '已拦截操作。请先停止任务，确认电机已释放后再检查喷墨头。请勿强行移动打印头。'
-AFTER_RELEASE = '已拦截操作。请检查喷墨头是否仍在抓取器上，并手动将打印头移动到左下角，然后点击“好的”并继续打印。'
+AFTER_RELEASE = '已拦截操作。请确保打印头位于左下角，喷墨头已归位。确认后点击“好的”。'
+GUI_LOG = '/home/lava/printer_data/logs/gui.log'
+# The factory GUI logs the button callback separately from window destruction.
+# Only consume new callbacks for the inspection dialog, never UI Ready: 0.
+CLICK = re.compile(
+    rb'\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \(:\s*\d+\) '
+    rb'<Controller Exception> \{on_exception_dialog_ok_cancel\} '
+    rb'exception dialog clicked:\d+, exception id:522, index:0, code:99\r?')
+IDLE = ('standby', 'cancelled', 'complete', 'error')
+START = ('SDCARD_PRINT_FILE', 'SDCARD_PRINT_FILE_WITH_PARAMETERS')
+RESUME = ('RESUME', 'RESUME_BASE', 'M24')
 
 
 class InkGuard:
     def __init__(self, config):
-        self.printer = config.get_printer()
-        self.pending = None
-        self.path = config.get('state_file')
-        if not os.path.isabs(self.path):
+        self._mkp_printer = config.get_printer()
+        self._mkp_reactor = self._mkp_printer.get_reactor()
+        self._mkp_path = config.get('state_file')
+        if not os.path.isabs(self._mkp_path):
             raise config.error('state_file must be absolute')
-        self.active = False
-        self.gcode = self.printer.lookup_object('gcode')
+        self._mkp_active = False
+        self._mkp_pending = self._mkp_cursor = self._mkp_held_file = None
+        self._mkp_waiting_pause = False
+        self._mkp_need_home = False
+        self._mkp_gcode = self._mkp_printer.lookup_object('gcode')
+        self._mkp_timer = self._mkp_reactor.register_timer(self._poll)
         for name in ('CHECK', 'BEGIN', 'END', 'CONFIRM_DOCKED'):
-            self.gcode.register_command('MKP_INK_' + name, getattr(self, name))
-        self.printer.register_event_handler('klippy:ready', self.install)
+            self._mkp_gcode.register_command('MKP_INK_' + name, getattr(self, name))
+        self._mkp_printer.register_event_handler('klippy:ready', self.install)
+        self._mkp_printer.register_event_handler('virtual_sdcard:reset_file', self._reset)
 
     def install(self):
-        # Reject SD start and resume before dispatch to the original handler.
-        for name in ('SDCARD_PRINT_FILE', 'M24', 'RESUME', 'G28',
-                     'SENSORLESS_HOME_X', 'SENSORLESS_HOME_Y', 'SENSORLESS_HOME_Z',
-                     '_HOMING_PRECISE_COREXY_ADVANCED', 'HOMING_PRECISE_COREXY_ADVANCED',
-                     'HOMING_PRECISE_COREXY'):
-            original = self.gcode.register_command(name, None)
+        self._mkp_sd = self._mkp_printer.lookup_object('virtual_sdcard')
+        self._mkp_pause = self._mkp_printer.lookup_object('pause_resume')
+        # Klipper treats every attribute named stats as a periodic callback.
+        self._mkp_print_stats = self._mkp_printer.lookup_object('print_stats')
+        self._mkp_tool = self._mkp_printer.lookup_object('toolhead')
+        self._mkp_motors = self._mkp_printer.lookup_object('stepper_enable')
+        self._mkp_exceptions = self._mkp_printer.lookup_object('exception_manager')
+        for name in START + RESUME + (
+                'SDCARD_PRINT_PL_RESTORE', 'G28', 'SENSORLESS_HOME_X',
+                'SENSORLESS_HOME_Y', 'SENSORLESS_HOME_Z',
+                '_HOMING_PRECISE_COREXY_ADVANCED', 'HOMING_PRECISE_COREXY_ADVANCED',
+                'HOMING_PRECISE_COREXY', 'CANCEL_PRINT', 'SDCARD_RESET_FILE'):
+            original = self._mkp_gcode.register_command(name, None)
             if original is not None:
-                def guarded(cmd, run=original):
-                    self.CHECK(cmd)
-                    return run(cmd)
-                self.gcode.register_command(name, guarded)
-        for name in ('CANCEL_PRINT', 'SDCARD_RESET_FILE'):
-            original = self.gcode.register_command(name, None)
-            if original is not None:
-                def cancel(cmd, run=original):
-                    self.active = False
-                    return run(cmd)
-                self.gcode.register_command(name, cancel)
+                def guarded(cmd, run=original, entry=name):
+                    return self._dispatch(entry, run, cmd)
+                self._mkp_gcode.register_command(name, guarded)
+
+    def _reset(self, *args):
+        self._mkp_pending = self._mkp_cursor = self._mkp_held_file = None
+        self._mkp_active = self._mkp_waiting_pause = self._mkp_need_home = False
+        self._mkp_reactor.update_timer(self._mkp_timer, self._mkp_reactor.NEVER)
+
+    def _state(self):
+        return self._mkp_print_stats.get_status(self._mkp_reactor.monotonic())['state']
+
+    def _matches(self, state):
+        try:
+            with open(self._mkp_path, 'rb') as stream:
+                return stream.read(128) == self.encode(state)
+        except OSError:
+            return False
+
+    def _dispatch(self, entry, run, cmd):
+        if entry in ('CANCEL_PRINT', 'SDCARD_RESET_FILE'):
+            self._reset()
+            return run(cmd)
+        if entry in START:
+            if self._state() == 'paused' or self._mkp_sd.is_active():
+                # A second Start must not let _reset_file discard a paused job.
+                raise cmd.error('请继续当前任务或先取消它。', action='pause',
+                                level=2, proactive_report=0)
+            if not self._matches('docked'):
+                return self._hold_start(run, cmd)
+        if (entry == 'M24' and self._state() in IDLE
+                and self._mkp_sd.current_file is not None and self._mkp_sd.file_position == 0
+                and not self._mkp_sd.is_active() and not self._matches('docked')):
+            return self._hold_start(run, cmd)
+        self.CHECK(cmd)
+        if entry in RESUME:
+            if self._mkp_held_file is not None:
+                # This is a paused file before line 1. INNER_RESUME would home,
+                # pick up a tool and purge despite there being no print position.
+                if (self._mkp_sd.current_file is not self._mkp_held_file or self._mkp_sd.file_position != 0
+                        or self._state() != 'paused' or not self._mkp_pause.sd_paused
+                        or not self._mkp_pause.is_paused or self._mkp_sd.is_active()):
+                    raise cmd.error('暂停任务已改变，请重新检查。', action='pause',
+                                    level=2, proactive_report=0)
+                base = self._mkp_gcode.create_gcode_command(
+                    'RESUME_BASE', 'RESUME_BASE MOVE=0', {'MOVE': '0'})
+                self._mkp_pause.cmd_RESUME_BASE(base)
+                self._mkp_held_file = None
+                return
+            if self._mkp_need_home:
+                axes = self._mkp_tool.get_status(self._mkp_reactor.monotonic())['homed_axes']
+                if not set('xyz').issubset(axes):
+                    raise cmd.error('电机已释放。请先安全归零，再继续任务。',
+                                    action='pause', level=2, proactive_report=0)
+                self._mkp_need_home = False
+        return run(cmd)
+
+    def _hold_start(self, run, cmd):
+        # U1 starts by queuing virtual_sdcard.work_handler on the same reactor.
+        # Set the stop flag synchronously BEFORE yielding to that worker. It
+        # publishes printing -> paused without reading a single G-code line.
+        if self._mkp_pause.is_paused or self._mkp_pause.pause_command_sent or self._mkp_sd.is_cmd_from_sd():
+            self.CHECK(cmd)
+            return
+        run(cmd)
+        self._mkp_sd.must_pause_work = True
+        self._mkp_held_file = self._mkp_sd.current_file
+        self._mkp_gcode.run_script_from_command('PAUSE_BASE')
+        if (self._mkp_held_file is None or self._mkp_sd.is_active() or self._mkp_sd.file_position
+                or not self._mkp_pause.sd_paused or self._state() != 'paused'):
+            raise cmd.error('任务已被拦截，未能确认暂停位置。', action='pause',
+                            id=522, index=0, code=98, level=2)
+        self._alert()
 
     def require(self, cmd, state):
+        if self._matches(state):
+            return
+        if self._mkp_sd.is_active() or self._state() == 'printing':
+            # U1's SD worker catches action=pause, executes PAUSE ON_ERROR=1
+            # and retains the current line. Never let this enter CANCEL_PRINT.
+            self._mkp_waiting_pause = True
+            self._mkp_reactor.update_timer(self._mkp_timer, self._mkp_reactor.NOW)
+            if not self._mkp_sd.is_cmd_from_sd():
+                self._mkp_gcode.run_script_from_command('PAUSE ON_ERROR=1')
+        else:
+            self._alert()
+        raise cmd.error(AFTER_RELEASE if self._mkp_pending else STOP_FIRST, action='pause',
+                        id=522, index=0, code=99 if self._mkp_pending else 98,
+                        level=2, proactive_report=0)
+
+    def _stopped(self):
+        return (not self._mkp_sd.is_active() and self._state() in IDLE + ('paused',))
+
+    def _released(self):
+        motors = self._mkp_motors.get_status(self._mkp_reactor.monotonic())['steppers']
+        return (all(motors.get(axis) is False for axis in ('stepper_x', 'stepper_y', 'stepper_z'))
+                and all(enabled is False for enabled in motors.values()))
+
+    @staticmethod
+    def _log_position():
+        info = os.stat(GUI_LOG, follow_symlinks=False)
+        # The U1 creates the log as root and assigns it to lava at boot.
+        import pwd
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                or info.st_uid not in (0, pwd.getpwnam('lava').pw_uid)):
+            raise OSError('Unexpected U1 GUI log ownership or mode')
+        return info.st_dev, info.st_ino, info.st_size
+
+    def _screen_clicked(self):
+        dev, ino, pos = self._mkp_cursor
+        newdev, newino, end = self._log_position()
+        if (newdev, newino) != (dev, ino) or end < pos:
+            # Do not replay old lines after rotation/truncation.
+            self._mkp_cursor = newdev, newino, end
+            return False
+        if end == pos:
+            return False
+        with open(GUI_LOG, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (info.st_dev, info.st_ino) != (dev, ino):
+                return False
+            stream.seek(pos)
+            chunk = stream.read(min(end - pos, 65536))
+        size = chunk.rfind(b'\n') + 1
+        if not size and len(chunk) == 65536:
+            self._mkp_cursor = dev, ino, pos + len(chunk)
+            return False
+        self._mkp_cursor = dev, ino, pos + size
+        return any(CLICK.fullmatch(line) for line in chunk[:size].split(b'\n'))
+
+    def _poll(self, eventtime):
+        if not self._mkp_waiting_pause and not self._mkp_pending:
+            return self._mkp_reactor.NEVER
+        if self._mkp_gcode.get_mutex().test():
+            return eventtime + 0.2
         try:
-            with open(self.path, 'rb') as stream:
-                if stream.read(128) == self.encode(state):
-                    return
-        except OSError:
-            pass
-        stats = self.printer.lookup_object('print_stats')
-        status = stats.get_status(self.printer.get_reactor().monotonic())
-        idle = status['state'] in ('standby', 'cancelled', 'complete', 'error')
-        self.pending = None
+            with self._mkp_gcode.get_mutex():
+                if self._mkp_waiting_pause and self._stopped():
+                    self._mkp_waiting_pause = False
+                    self._alert()
+                if self._mkp_pending and self._mkp_cursor and self._screen_clicked():
+                    self._confirm(self._mkp_gcode)
+                    logging.info('MKP ink guard: inspection confirmed on U1 touchscreen')
+        except Exception:
+            logging.exception('MKP inspection not confirmed; keeping interlock')
+            self._mkp_cursor = None
+        if self._mkp_waiting_pause or (self._mkp_pending and self._mkp_cursor):
+            return self._mkp_reactor.monotonic() + 0.25
+        return self._mkp_reactor.NEVER
+
+    def _alert(self):
         message = STOP_FIRST
-        if idle:
+        if self._stopped():
             try:
-                toolhead = self.printer.lookup_object('toolhead')
-                toolhead.wait_moves()
-                self.gcode.run_script_from_command('M84')
-                toolhead.wait_moves()
-                now = self.printer.get_reactor().monotonic()
-                motors = self.printer.lookup_object('stepper_enable').get_status(now)['steppers']
-                if (all(motors.get(axis) is False for axis in ('stepper_x', 'stepper_y', 'stepper_z'))
-                        and all(enabled is False for enabled in motors.values())
-                        and stats.get_status(now)['state'] in ('standby', 'cancelled', 'complete', 'error')):
-                    self.pending = os.urandom(12).hex()
+                self._mkp_tool.wait_moves()
+                if self._state() == 'paused' and self._mkp_held_file is None:
+                    self._mkp_need_home = True
+                self._mkp_gcode.run_script_from_command('M84')
+                self._mkp_tool.wait_moves()
+                if self._stopped() and self._released():
+                    if self._mkp_pending is None:
+                        self._mkp_pending = os.urandom(12).hex()
                     message = AFTER_RELEASE
-            except Exception as exc:
-                message += ' 无法确认电机已释放：' + str(exc)
-        self.gcode.respond_raw("// action:prompt_begin MKPSpectrum 喷墨头安全警告")
-        self.gcode.respond_raw("// action:prompt_text " + message)
-        if self.pending:
-            self.gcode.respond_raw("// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=" + self.pending + "|warning")
-        self.gcode.respond_raw("// action:prompt_show")
-        raise cmd.error(message, id=522, index=0, code=99 if self.pending else 98)
+                    if self._mkp_cursor is None:
+                        try:
+                            self._mkp_cursor = self._log_position()
+                            self._mkp_reactor.update_timer(self._mkp_timer, self._mkp_reactor.NOW)
+                        except OSError:
+                            logging.exception('U1 inspection button log not available')
+            except Exception:
+                logging.exception('Unable to release motors for ink inspection')
+        if message != AFTER_RELEASE:
+            self._mkp_pending = self._mkp_cursor = None
+        self._mkp_gcode.respond_raw('// action:prompt_begin MKPSpectrum 喷墨头安全警告')
+        self._mkp_gcode.respond_raw('// action:prompt_text ' + message)
+        if self._mkp_pending:
+            self._mkp_gcode.respond_raw('// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=' + self._mkp_pending + '|warning')
+        self._mkp_gcode.respond_raw('// action:prompt_show')
+        # A UI notification is independent of the SD worker's error action.
+        self._mkp_exceptions.raise_exception_async(
+            522, 0, 99 if self._mkp_pending else 98, message, oneshot=1, level=3, action='none')
 
     @staticmethod
     def encode(state):
         return json.dumps({'version': 1, 'state': state}, sort_keys=True).encode()
 
     def save(self, cmd, state):
-        folder = os.path.dirname(self.path)
+        folder = os.path.dirname(self._mkp_path)
         try:
             with tempfile.NamedTemporaryFile(dir=folder, delete=False) as stream:
                 stream.write(self.encode(state))
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(stream.name, self.path)
+            os.replace(stream.name, self._mkp_path)
             if os.name == 'posix':
                 fd = os.open(folder, os.O_RDONLY)
                 try:
@@ -104,29 +263,33 @@ class InkGuard:
 
     def BEGIN(self, cmd):
         self.CHECK(cmd)
-        self.pending = None
+        self._mkp_pending = self._mkp_cursor = None
         self.save(cmd, 'possibly_mounted')
-        self.active = True
+        self._mkp_active = True
 
     def END(self, cmd):
-        self.printer.lookup_object('toolhead').wait_moves()
-        if not self.active:
+        self._mkp_printer.lookup_object('toolhead').wait_moves()
+        if not self._mkp_active:
             raise cmd.error('No uninterrupted inkjet sequence')
         self.require(cmd, 'possibly_mounted')
-        self.active = False
+        self._mkp_active = False
         self.save(cmd, 'docked')
 
     def CONFIRM_DOCKED(self, cmd):
-        if not self.pending or cmd.get('CHECK_ID', '') != self.pending:
-            raise cmd.error('Expired inspection prompt')
-        stats = self.printer.lookup_object('print_stats')
-        status = stats.get_status(self.printer.get_reactor().monotonic())
-        if status['state'] not in ('standby', 'cancelled', 'complete', 'error') or cmd.get('INSPECTED', '') != 'YES':
-            raise cmd.error('Stop print and physically verify inkjet dock first')
-        self.active = False
+        if (not self._mkp_pending or cmd.get('CHECK_ID', '') != self._mkp_pending
+                or cmd.get('INSPECTED', '') != 'YES'):
+            raise cmd.error('Expired inspection prompt', action='pause',
+                            level=2, proactive_report=0)
+        self._confirm(cmd)
+
+    def _confirm(self, cmd):
+        if not self._mkp_pending or not self._stopped() or not self._released():
+            raise cmd.error('请等待暂停并释放电机。', action='pause',
+                            level=2, proactive_report=0)
+        self._mkp_active = False
         self.save(cmd, 'docked')
-        self.pending = None
-        self.gcode.respond_raw("// action:prompt_end")
+        self._mkp_pending = self._mkp_cursor = None
+        self._mkp_gcode.respond_raw('// action:prompt_end')
 
 
 def load_config(config):
