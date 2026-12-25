@@ -7,6 +7,7 @@ import tempfile
 class InkGuard:
     def __init__(self, config):
         self.printer = config.get_printer()
+        self.pending = None
         self.path = config.get('state_file')
         if not os.path.isabs(self.path):
             raise config.error('state_file must be absolute')
@@ -40,9 +41,24 @@ class InkGuard:
                     return
         except OSError:
             pass
-        message = '已阻止操作：无法确认喷墨头已归还。请检查滑车和停靠位，确认喷墨头已停靠后再解除锁定。'
-        self.gcode.respond_raw("// action:prompt_begin 喷墨头安全检查")
+        stats = self.printer.lookup_object('print_stats')
+        status = stats.get_status(self.printer.get_reactor().monotonic())
+        idle = status['state'] in ('standby', 'cancelled', 'complete', 'error')
+        self.pending = None
+        message = '已阻止操作：请检查滑车，确认喷墨头已放回停靠位。'
+        if idle:
+            try:
+                self.gcode.run_script_from_command('M84')
+            except Exception as exc:
+                raise cmd.error(message + ' 电机关闭失败：' + str(exc))
+            self.pending = os.urandom(12).hex()
+            message += '已执行 M84。确认停靠后点击“好的”复位安全记录，随后请重新归零。'
+        else:
+            message += '请先停止任务，再重新检查。'
+        self.gcode.respond_raw("// action:prompt_begin MKPSpectrum 喷墨头安全警告")
         self.gcode.respond_raw("// action:prompt_text " + message)
+        if self.pending:
+            self.gcode.respond_raw("// action:prompt_button 好的|MKP_INK_CONFIRM_DOCKED INSPECTED=YES CHECK_ID=" + self.pending + "|warning")
         self.gcode.respond_raw("// action:prompt_show")
         raise cmd.error(message)
 
@@ -73,6 +89,7 @@ class InkGuard:
 
     def BEGIN(self, cmd):
         self.CHECK(cmd)
+        self.pending = None
         self.save(cmd, 'possibly_mounted')
         self.active = True
 
@@ -85,12 +102,16 @@ class InkGuard:
         self.save(cmd, 'docked')
 
     def CONFIRM_DOCKED(self, cmd):
+        if not self.pending or cmd.get('CHECK_ID', '') != self.pending:
+            raise cmd.error('Expired inspection prompt')
         stats = self.printer.lookup_object('print_stats')
         status = stats.get_status(self.printer.get_reactor().monotonic())
         if status['state'] not in ('standby', 'cancelled', 'complete', 'error') or cmd.get('INSPECTED', '') != 'YES':
             raise cmd.error('Stop print and physically verify inkjet dock first')
         self.active = False
         self.save(cmd, 'docked')
+        self.pending = None
+        self.gcode.respond_raw("// action:prompt_end")
 
 
 def load_config(config):
