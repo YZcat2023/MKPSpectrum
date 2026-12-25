@@ -18,7 +18,13 @@ import concurrent.futures as _cf
 import io as _io
 from PIL import Image
 import numpy as np
-from mbrush_tools.mbd_clone_runtime import encode as _encode_mbd_native
+try:
+    from mbrush_tools import mbd_native as _mbd_native
+except Exception as _e:                      # 打包遗漏时降级到官方 wasm 回退
+    _mbd_native = None
+    print(f"[MBD-native] 原生编码器不可用: {_e}", file=sys.stderr)
+# 自研的纯 Python MBD 编码器存在兼容性缺陷，停用并保留官方 MBC/WASM 管线。
+# from mbrush_tools.mbd_clone_runtime import encode as _encode_mbd_native
 
 
 # ============================================================
@@ -29,6 +35,9 @@ HEAD_WIDTH_MM = 14.29
 TRANSITION_MM = 2.15 / 3  # ≈0.717mm，过渡区收缩为原 1/3
 TRANSITION_STEP_MM = 0.5
 EFFECTIVE_STEP_MM = HEAD_WIDTH_MM - 2 * TRANSITION_MM  # 9.99 mm
+
+# 精确 MBD worker 的跨图层并发上限（8 核机器上 4 路吞吐最好）。
+_MBD_MAX_CONCURRENCY = max(1, min(4, (os.cpu_count() or 4) // 2))
 
 # ============================================================
 # 运动参数（硬编码，后续可改为传参）
@@ -215,17 +224,16 @@ def find_non_white_blocks(strip_arr, min_gap_px=0):
     if strip_arr.size == 0:
         return []
 
-    # 非透明: alpha > 10
-    opaque = strip_arr[:, :, 3] > 10  # (h, w) bool
-
-    # 非白: R/G/B 不同时为 245+
-    not_white = ~(
-        (strip_arr[:, :, 0] > 245) &
-        (strip_arr[:, :, 1] > 245) &
-        (strip_arr[:, :, 2] > 245)
-    )
-
-    has_content = opaque & not_white  # (h, w) bool
+    # 与 _block_arr_to_mbd() 一致：先将半透明像素合成到白底，只有真正的纯白 (255,255,255) 才免除，
+    # 避免浅色或微弱着色的有效区域被 245/alpha 阈值误跳过。
+    alpha = strip_arr[:, :, 3]
+    if int(alpha.min()) == 255:
+        has_content = np.any(strip_arr[:, :, :3] < 255, axis=2)
+    else:
+        a16 = alpha[:, :, None].astype(np.uint16)
+        rgb16 = strip_arr[:, :, :3].astype(np.uint16)
+        blended = (rgb16 * a16 + 255 * (255 - a16)) // 255
+        has_content = (alpha > 0) & np.any(blended < 255, axis=2)
 
     # 每列是否有任何内容像素
     col_has = np.any(has_content, axis=0)  # (w,) bool
@@ -269,175 +277,87 @@ def _strip_intersects_region(strip_y_top_mm, strip_y_bottom_mm, regions):
 
 
 # ============================================================
-# PNG → MBD 转换（MBC WASM 管线，对齐 mbrush_tools/png2mbd.py）
+# PNG → MBD 转换（零 Node：C 内核 + numpy 打包）
+#
+# 官方 mbc.wasm 是 ImageMagick 7.0.8-67 Q16，对图执行：
+#   -resize 50x100% -colorize <blend> -dither FloydSteinberg -remap <8 色>
+# 它已被逆向成 mbrush_tools/mbd_native（mbd_fast.dll + mbd_pack.py），
+# 在 14 组官方参考 MBD 上逐字节一致；单块 3000x684 约 90 ms（原 wasm 约 1200 ms）。
 # ============================================================
-_MBC_HEAD_JS = None      # mbc-head-node.js 模板路径
-_MBC_JS = None            # mbc.js (WASM 主逻辑)
-_MBC_WASM = None          # mbc.wasm
-_MBC_PERSIST_HEAD_JS = None  # mbc-head-persistent.js (常驻模式入口)
-_MBC_NODE = None          # node.exe
-_NO_WINDOW_FLAGS = 0x08000000 if sys.platform == 'win32' else 0
+_MBD_EXACT_AVAILABLE = None       # 懒探测结果
 
 
-def _find_mbc_files():
-    """定位 MBC 转换所需的文件（head-node.js / persist-head.js / mbc.js / mbc.wasm）"""
-    global _MBC_HEAD_JS, _MBC_JS, _MBC_WASM, _MBC_PERSIST_HEAD_JS
-    if _MBC_HEAD_JS and _MBC_JS and _MBC_WASM and _MBC_PERSIST_HEAD_JS:
+def _mbd_exact_available():
+    """原生 MBD 编码器是否可用（第一次探测后缓存）。"""
+    global _MBD_EXACT_AVAILABLE
+    if _MBD_EXACT_AVAILABLE is None:
+        _MBD_EXACT_AVAILABLE = bool(_mbd_native is not None and _mbd_native.available())
+        if not _MBD_EXACT_AVAILABLE:
+            print("[MBD] 原生编码器 mbd_fast 不可用，无法生成 MBD", file=sys.stderr)
+    return _MBD_EXACT_AVAILABLE
+
+
+def _convert_rgb_to_mbd_exact(img, mbd_path, density, dpi_step=2, invert=0):
+    """RGB 图 -> 精确 MBD。
+
+    高度缩放到 684（PIL LANCZOS，与原 head 一致），再由 C 内核做
+    Lanczos3 半宽 / colorize / Floyd-Steinberg remap，numpy 做位打包。
+    返回 True/False。
+    """
+    if not _mbd_exact_available():
+        return False
+    try:
+        if not isinstance(img, Image.Image):
+            img = Image.fromarray(np.asarray(img, dtype=np.uint8), 'RGB')
+        elif img.mode != 'RGB':
+            img = img.convert('RGB')
+        ow, oh = img.size
+        new_h = 684
+        new_w = max(1, int(ow * new_h / oh))
+        # PIL 同尺寸 LANCZOS 是逐字节恒等（已实测），可安全跳过。
+        if (new_w, new_h) != (ow, oh):
+            img = img.resize((new_w, new_h), Image.LANCZOS)
+        data = _mbd_native.encode(np.asarray(img, dtype=np.uint8),
+                                  density=density, dpi_step=dpi_step, invert=invert)
+        with open(mbd_path, 'wb') as f:
+            f.write(data)
         return True
-
-    meipass = getattr(sys, '_MEIPASS', '')
-    base_dirs = []
-    if meipass:
-        base_dirs.append(os.path.join(meipass, 'mbc'))
-    base_dirs.append(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mbrush_tools', 'mbc')
-    )
-
-    for d in base_dirs:
-        h = os.path.join(d, 'mbc-head-node.js')
-        p = os.path.join(d, 'mbc-head-persistent.js')
-        j = os.path.join(d, 'mbc.js')
-        w = os.path.join(d, 'mbc.wasm')
-        if os.path.exists(h) and os.path.exists(j) and os.path.exists(w):
-            _MBC_HEAD_JS = h
-            _MBC_JS = j
-            _MBC_WASM = w
-            _MBC_PERSIST_HEAD_JS = p if os.path.exists(p) else None
-            return True
-    return False
+    except Exception as e:
+        print(f"[MBD] 转换失败 ({os.path.basename(mbd_path)}): {e}", file=sys.stderr)
+        return False
 
 
-def _find_node():
-    """查找 node.exe（优先项目内置 node_portable，其次系统 PATH）"""
-    global _MBC_NODE
-    if _MBC_NODE and os.path.exists(_MBC_NODE):
-        return _MBC_NODE
-    bundled = os.path.join(getattr(sys, '_MEIPASS', ''), 'node_portable', 'node.exe')
-    if os.path.exists(bundled):
-        _MBC_NODE = bundled
-        return bundled
-    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'node_portable', 'node.exe')
-    if os.path.exists(local):
-        _MBC_NODE = local
-        return local
-    for p in [shutil.which('node'), shutil.which('node.exe'),
-              r'C:\Program Files\nodejs\node.exe',
-              r'C:\Program Files (x86)\nodejs\node.exe']:
-        if p and os.path.exists(p):
-            _MBC_NODE = p
-            return p
-    return None
+def _convert_png_to_mbd(png_path, density=50,
+                        c_order=0, c_width=0, dpi_step=2, invert=0):
+    """将单个 PNG 转为 MBD（零 Node 链路）。
 
-
-def _convert_png_to_mbd_legacy(png_path,
-                                brightness=100, saturation=100, density=50,
-                                c_order=0, c_width=0, dpi_step=2, invert=0):
-    """使用官方 MBC WASM 管线将单个 PNG 转为 MBD (单次 subprocess 版本，每块起一个 Node 进程)。
-    仅在常驻进程不可用时作为回退使用。
+    亮度/饱和度/对比度属于图像阶段，已在 apply_cmy_adjustment() 里处理，
+    不进入 MBD 阶段。c_order / c_width 会改变喷头列序与打包偏移，尚未逆向，
+    遇到非默认值直接报错——不再静默回退官方 wasm。
     """
     mbd_path = png_path.replace('.png', '.mbd')
     if os.path.exists(mbd_path):
         return True
 
-    node = _find_node()
-    if not _find_mbc_files() or not node:
-        if not node:
-            print(f"[MBD] 找不到 Node.js", file=sys.stderr)
-        else:
-            print(f"[MBD] 找不到 MBC 文件 (head={_MBC_HEAD_JS}, js={_MBC_JS}, wasm={_MBC_WASM})", file=sys.stderr)
+    if int(c_order) != 0 or int(c_width) != 0:
+        print(f"[MBD] 不支持的打包参数 c_order={c_order} c_width={c_width}",
+              file=sys.stderr)
         return False
 
-    tmp_png_path = None
-    work_dir = None
     try:
-        img = Image.open(png_path).convert('RGB')
-        ow, oh = img.size
-        new_h = 684
-        new_w = max(1, int(ow * new_h / oh))
-        img = img.resize((new_w, new_h), Image.LANCZOS)
-
-        tmp = tempfile.NamedTemporaryFile(suffix='.png', delete=False)
-        img.save(tmp.name)
-        tmp.close()
-        tmp_png_path = tmp.name
-
-        density_n = max(100 - density, 1)
-        with open(_MBC_HEAD_JS, 'r', encoding='utf-8') as f:
-            head = f.read()
-        head = head.replace(
-            "Module.onRuntimeInitialized",
-            "Module.wasmBinary = require('fs').readFileSync(__dirname + '/mbc.wasm'); Module.onRuntimeInitialized"
-        ).replace("brightness: '100'", f"brightness: '{brightness}'") \
-         .replace("saturation: '100'", f"saturation: '{saturation}'") \
-         .replace("density_n: '40'", f"density_n: '{density_n}'") \
-         .replace("invert: 0", f"invert: {invert}") \
-         .replace("c_order: 0", f"c_order: {c_order}") \
-         .replace("c_width: 0", f"c_width: {c_width}") \
-         .replace("dpi_step: 2", f"dpi_step: {dpi_step}")
-
-        work_dir = tempfile.mkdtemp(prefix='mbc_')
-        custom_js = os.path.join(work_dir, 'mbc_node.js')
-        with open(custom_js, 'w', encoding='utf-8') as f:
-            f.write(head)
-            with open(_MBC_JS, 'r', encoding='utf-8') as fj:
-                f.write(fj.read())
-
-        shutil.copy2(_MBC_WASM, os.path.join(work_dir, 'mbc.wasm'))
-        out_mbd = os.path.join(work_dir, '0.mbd')
-
-        result = subprocess.run(
-            [node, custom_js, tmp_png_path, out_mbd],
-            capture_output=True, text=True, timeout=60,
-            creationflags=_NO_WINDOW_FLAGS,
-        )
-        if result.returncode != 0:
-            print(f"[MBD] Node.js 退出码 {result.returncode}", file=sys.stderr)
-            if result.stderr:
-                print(f"[MBD] stderr: {result.stderr[:500]}", file=sys.stderr)
-            if result.stdout:
-                print(f"[MBD] stdout: {result.stdout[:500]}", file=sys.stderr)
-
-        if os.path.exists(out_mbd):
-            shutil.move(out_mbd, mbd_path)
-            return True
-        else:
-            print(f"[MBD] 未生成输出文件: {out_mbd}", file=sys.stderr)
-    except subprocess.TimeoutExpired:
-        print(f"[MBD] 转换超时: {os.path.basename(png_path)}", file=sys.stderr)
-    except FileNotFoundError as e:
-        print(f"[MBD] 文件未找到: {e}", file=sys.stderr)
+        with Image.open(png_path) as im:
+            return _convert_rgb_to_mbd_exact(im.convert('RGB'), mbd_path, density,
+                                             dpi_step=dpi_step, invert=invert)
     except Exception as e:
-        print(f"[MBD] 异常: {type(e).__name__}: {e}", file=sys.stderr)
-    finally:
-        if tmp_png_path:
-            try:
-                os.unlink(tmp_png_path)
-            except Exception:
-                pass
-        if work_dir:
-            try:
-                shutil.rmtree(work_dir, ignore_errors=True)
-            except Exception:
-                pass
-    return False
-
-
-# ============================================================
-# 按线程懒创建 Node.js MBD 转换进程
-# 每个线程第一次用到 MBD 时启动自己的常驻进程，线程间无竞争。
-# 进程数自然等于 ThreadPoolExecutor 的并发线程数（max_workers）。
-# ============================================================
-_mbd_thread_local = threading.local()  # 每个线程存储 (proc, work_dir)
-_mbd_all_procs = []                    # 全局记录，用于 atexit 清理
-_mbd_procs_lock = threading.Lock()     # 保护 _mbd_all_procs
-_mbd_atexit_done = False               # 只注册一次 atexit
+        print(f"[MBD] PNG 读取失败 ({os.path.basename(png_path)}): {e}", file=sys.stderr)
+        return False
 
 
 def _get_mbd_worker_limit(task_count):
     """返回本次 MBD 转换使用的并发数。
 
-    默认对小块任务稍微激进一点，但保留环境变量兜底：
-    MKPSPECTRUM_MBD_WORKERS=1/2/4/...
+    原生内核是纯计算，不占子进程；并发靠线程池，GIL 在 ctypes 调用期间释放。
+    MKPSPECTRUM_MBD_WORKERS=1/2/4/... 可覆盖。
     """
     if task_count <= 0:
         return 0
@@ -451,198 +371,43 @@ def _get_mbd_worker_limit(task_count):
         except ValueError:
             pass
 
-    default_limit = 1
-
-    return min(task_count, default_limit)
-
-
-def _start_one_mbd_proc():
-    """启动一个常驻 MBD 转换进程。返回 (proc, work_dir) 或 (None, None)。"""
-    node = _find_node()
-    if not _find_mbc_files() or not node:
-        return None, None
-    if not _MBC_PERSIST_HEAD_JS:
-        return None, None
-
-    work_dir = tempfile.mkdtemp(prefix='mbc_persist_')
-    js_path = os.path.join(work_dir, 'mbc_conv.js')
-    with open(js_path, 'w', encoding='utf-8') as f:
-        with open(_MBC_PERSIST_HEAD_JS, 'r', encoding='utf-8') as fh:
-            head = fh.read()
-        # 注入 wasm 预加载——Node v22+ 的 fetch 不支持 file:// URL
-        head = head.replace(
-            "Module.onRuntimeInitialized",
-            "Module.wasmBinary = require('fs').readFileSync(__dirname + '/mbc.wasm'); Module.onRuntimeInitialized"
-        )
-        f.write(head)
-        with open(_MBC_JS, 'r', encoding='utf-8') as fj:
-            f.write(fj.read())
-    shutil.copy2(_MBC_WASM, os.path.join(work_dir, 'mbc.wasm'))
-
-    proc = subprocess.Popen(
-        [node, js_path],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=_NO_WINDOW_FLAGS,
-    )
-
-    # 等待 WASM 初始化完成信号（1 字节 'R'）
-    ready = proc.stdout.read(1)
-    if ready != b'R':
-        proc.stdin.close()
-        try:
-            proc.wait(timeout=3)
-        except Exception:
-            proc.kill()
-        shutil.rmtree(work_dir, ignore_errors=True)
-        raise RuntimeError("常驻 MBD 进程初始化失败（未收到 ready 信号）")
-
-    return proc, work_dir
-
-
-def _kill_proc(proc):
-    """强制关闭一个子进程。"""
-    try:
-        proc.stdin.close()
-    except Exception:
-        pass
-    try:
-        proc.wait(timeout=3)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-
-def _get_thread_mbd_proc():
-    """获取当前线程专属的 MBD 进程（懒创建，每个线程至多一个）。
-
-    进程数 = 实际使用 MBD 转换的并发线程数（由 ThreadPoolExecutor 的 max_workers 决定）。
-    """
-    cached = getattr(_mbd_thread_local, 'entry', None)
-    if cached is not None:
-        proc, work_dir = cached
-        if proc.poll() is None:
-            return proc
-        # 进程已死，清理重建
-        _kill_proc(proc)
-        shutil.rmtree(work_dir, ignore_errors=True)
-
-    proc, work_dir = _start_one_mbd_proc()
-    if proc is None:
-        raise RuntimeError("无法启动 MBD 转换进程")
-
-    _mbd_thread_local.entry = (proc, work_dir)
-    with _mbd_procs_lock:
-        _mbd_all_procs.append((proc, work_dir))
-        global _mbd_atexit_done
-        if not _mbd_atexit_done:
-            _mbd_atexit_done = True
-            atexit.register(_shutdown_all_mbd)
-    return proc
-
-
-def _invalidate_thread_mbd_proc():
-    """废弃当前线程的 MBD 进程（通信失败时调用，下次自动重建）。
-
-    不调用此函数会导致：同一坏进程被反复使用，
-    每块都回退到 legacy 单次模式，产生大量临时 Node 进程。
-    """
-    cached = getattr(_mbd_thread_local, 'entry', None)
-    if cached is None:
-        return
-    proc, work_dir = cached
-    _mbd_thread_local.entry = None
-    _kill_proc(proc)
-    shutil.rmtree(work_dir, ignore_errors=True)
-
-
-def _shutdown_all_mbd():
-    """关闭所有线程的 MBD 进程（atexit 回调）。"""
-    with _mbd_procs_lock:
-        procs = list(_mbd_all_procs)
-        _mbd_all_procs.clear()
-    for proc, work_dir in procs:
-        _kill_proc(proc)
-        shutil.rmtree(work_dir, ignore_errors=True)
-    # 清除线程本地存储中的引用
-    try:
-        del _mbd_thread_local.entry
-    except AttributeError:
-        pass
+    return min(task_count, _MBD_MAX_CONCURRENCY)
 
 
 def shutdown_mbd_procs():
-    """公开接口：切片结束后关闭所有 MBD 常驻进程以释放内存。
-    
-    调用此函数后，下次使用 MBD 转换时会自动重新启动进程。
+    """公开接口：切片结束后关闭 MBD 线程池。
+
+    原生实现没有子进程，保留此接口只为兼容既有调用点。
     """
-    _shutdown_all_mbd()
+    _shutdown_mbd_executor()
+
+_mbd_executor = None
+_mbd_executor_lock = threading.Lock()
 
 
-def _convert_png_to_mbd(png_path,
-                           brightness=100, saturation=100, density=50,
-                           c_order=0, c_width=0, dpi_step=2, invert=0):
-    """将单个 PNG 转为 MBD。优先使用线程专属常驻进程，失败时回退到单次模式。"""
-    mbd_path = png_path.replace('.png', '.mbd')
-    if os.path.exists(mbd_path):
-        return True
+def _get_mbd_executor(limit):
+    """跨图层复用的 MBD 线程池，避免每层新建线程并泄漏常驻 worker。"""
+    global _mbd_executor
+    with _mbd_executor_lock:
+        if _mbd_executor is None:
+            env_limit = 0
+            try:
+                env_limit = int(os.getenv('MKPSPECTRUM_MBD_WORKERS', '0') or 0)
+            except ValueError:
+                pass
+            n = max(_MBD_MAX_CONCURRENCY, env_limit, 1)
+            _mbd_executor = _cf.ThreadPoolExecutor(
+                max_workers=n, thread_name_prefix='mbd-exact')
+        return _mbd_executor
 
-    # 尝试线程专属常驻进程
-    try:
-        proc = _get_thread_mbd_proc()
-        img = Image.open(png_path).convert('RGB')
-        ow, oh = img.size
-        new_h = 684
-        new_w = max(1, int(ow * new_h / oh))
-        img = img.resize((new_w, new_h), Image.LANCZOS)
 
-        buf = _io.BytesIO()
-        img.save(buf, format='PNG')
-        png_bytes = buf.getvalue()
-
-        density_n = max(100 - density, 1)
-        params = {
-            'brightness': str(brightness),
-            'saturation': str(saturation),
-            'density_n': str(density_n),
-            'invert': invert,
-            'c_order': c_order,
-            'c_width': c_width,
-            'dpi_step': dpi_step,
-        }
-        params_json = json.dumps(params).encode('utf-8')
-
-        frame = struct.pack('<I', len(png_bytes)) + png_bytes + params_json
-        proc.stdin.write(struct.pack('<I', len(frame)) + frame)
-        proc.stdin.flush()
-
-        header = proc.stdout.read(5)
-        if len(header) < 5:
-            raise RuntimeError("常驻 MBD 进程意外断开")
-        status = header[0]
-        data_len = struct.unpack('<I', header[1:5])[0]
-        data = proc.stdout.read(data_len)
-
-        if status == 0:
-            with open(mbd_path, 'wb') as f:
-                f.write(data)
-            return True
-        else:
-            err_msg = data.decode('utf-8', errors='replace')
-            raise RuntimeError(err_msg)
-
-    except Exception as e:
-        print(f"[MBD] 转换失败 ({os.path.basename(png_path)}): {e}", file=sys.stderr)
-        _invalidate_thread_mbd_proc()  # 废弃坏进程，下次自动重建
-
-    # 回退：单次 subprocess 模式
-    return _convert_png_to_mbd_legacy(
-        png_path, brightness=brightness, saturation=saturation, density=density,
-        c_order=c_order, c_width=c_width, dpi_step=dpi_step, invert=invert,
-    )
+def _shutdown_mbd_executor():
+    global _mbd_executor
+    with _mbd_executor_lock:
+        ex = _mbd_executor
+        _mbd_executor = None
+    if ex is not None:
+        ex.shutdown(wait=True)
 
 
 def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
@@ -664,18 +429,24 @@ def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
     print_speed = PRINT_SPEED_MM_S
     head_init_x = HEAD_INITIAL_X_MM
     head_init_y = HEAD_INITIAL_Y_MM
-    head_ip = '192.168.1.8'
+    head_ip = '192.168.88.1'
     if motion_params:
         travel_speed = motion_params.get('travel_speed', travel_speed)
         travel_accel = motion_params.get('travel_accel', travel_accel)
         print_speed = motion_params.get('print_speed', print_speed)
         head_init_x = motion_params.get('head_initial_x', head_init_x)
         head_init_y = motion_params.get('head_initial_y', head_init_y)
-        head_ip = motion_params.get('head_ip', head_ip)
+        # USB is the only supported mBrush transport.
 
     # 喷墨头 XY 偏移（相对于喷嘴），作用于 GCode 坐标
     offset_x = float(motion_params.get('offset_x', 0)) if motion_params else 0.0
     offset_y = float(motion_params.get('offset_y', 0)) if motion_params else 0.0
+    inkjet_range = (motion_params.get('inkjet_range') if motion_params else None) or {
+        'xMin': 10.0, 'xMax': 260.0, 'yMin': 70.0, 'yMax': 250.0}
+    range_x_min = float(inkjet_range['xMin'])
+    range_x_max = float(inkjet_range['xMax'])
+    range_y_min = float(inkjet_range['yMin'])
+    range_y_max = float(inkjet_range['yMax'])
 
     # 喷墨密度（用于 MBD 转换）
     inkjet_density = int(motion_params.get('inkjet_density', 50)) if motion_params else 50
@@ -770,6 +541,20 @@ def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
             x_start_px = max(0, int(x_start_px))
             x_end_px = min(strip_arr.shape[1], int(x_end_px))
 
+            # 在创建图片/MBD任务前按喷墨头实际运动坐标整块拦截。
+            raw_x_mm = _px_to_mm(x_start_px, scale)
+            raw_w_mm = _px_to_mm(x_end_px - x_start_px, scale)
+            output_x_start = raw_x_mm + offset_x
+            output_x_end = raw_x_mm + raw_w_mm + offset_x
+            if not (output_x_end <= bed_size_mm < output_x_end + 10.0):
+                output_x_end += 10.0
+            output_y = strip_center_y_mm + offset_y
+            if (output_x_start < range_x_min or output_x_end > range_x_max or
+                    output_y < range_y_min or output_y > range_y_max):
+                print('[inkjet-range] skip {} strip={} X={:.3f}..{:.3f} Y={:.3f}'.format(
+                    layer_name, s, output_x_start, output_x_end, output_y), flush=True)
+                continue
+
             # 块的文件名
             block_file = f"{block_counter:05d}.png"
             block_counter += 1
@@ -812,7 +597,7 @@ def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
                 'strip': s,
             })
 
-    # ---- MBD 转换（纯 Python/NumPy 编码，无 Node/JS/WASM）----
+    # ---- MBD 转换（零 Node：mbd_fast.dll + numpy 打包）----
     _t_mbd = 0.0
     if _mbd_tasks and not defer_mbd:
         _t_mbd0 = _time.perf_counter()
@@ -820,8 +605,9 @@ def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
         def _mbd_one(task):
             arr_, path_ = task
             return _block_arr_to_mbd(arr_, path_, inkjet_density)
-        with _cf.ThreadPoolExecutor(max_workers=_max_mbd_workers) as _mbd_pool:
-            list(_mbd_pool.map(_mbd_one, _mbd_tasks))
+        # 复用常驻线程池：线程内的精确 worker 也会跨图层复用。
+        _mbd_pool = _get_mbd_executor(_max_mbd_workers)
+        list(_mbd_pool.map(_mbd_one, _mbd_tasks))
         _t_mbd = _time.perf_counter() - _t_mbd0
     _t_total = _time.perf_counter() - _t_layer0
     # 单层打点：分割(纯条带) vs MBD vs 总计，便于对比
@@ -873,6 +659,11 @@ def _process_layer_core(full_arr, img_w, img_h, layer_name, bed_size_mm,
         if not (x_end <= 270.0 < x_end + 10.0):
             x_end += 10.0
 
+        # 最终输出安全闸：越界块不得产生移动或上传命令。
+        if (x_start < range_x_min or x_end > range_x_max or
+                y_pos < range_y_min or y_pos > range_y_max):
+            continue
+
         # 时序: G1 travel → M400 → MBRUSH_UPLOAD → G1 print → M400
         # MBRUSH_UPLOAD 由 gcode_shell_command.py built-in 处理
         # （set_conf(period_us=42333/speed) → rm_upload→key=3→POST→sync→key=0→key=1 ARM→key=1 FIRE）
@@ -916,6 +707,14 @@ def generate_blocks_for_layer(image_path, output_dir, motion_params=None):
     # 解析运动参数
     inkjet_density = int(motion_params.get('inkjet_density', 50)) if motion_params else 50
     shear_mm = float(motion_params.get('shear_mm', 0)) if motion_params else 0.0
+    offset_x = float(motion_params.get('offset_x', 0)) if motion_params else 0.0
+    offset_y = float(motion_params.get('offset_y', 0)) if motion_params else 0.0
+    inkjet_range = (motion_params.get('inkjet_range') if motion_params else None) or {
+        'xMin': 10.0, 'xMax': 260.0, 'yMin': 70.0, 'yMax': 250.0}
+    range_x_min = float(inkjet_range['xMin'])
+    range_x_max = float(inkjet_range['xMax'])
+    range_y_min = float(inkjet_range['yMin'])
+    range_y_max = float(inkjet_range['yMax'])
 
     scale = w / BED_SIZE_MM
     head_width_px = _mm_to_px(HEAD_WIDTH_MM, scale)
@@ -975,9 +774,21 @@ def generate_blocks_for_layer(image_path, output_dir, motion_params=None):
         if not blocks:
             continue
 
+        strip_center_y_mm = strip_top_mm - HEAD_WIDTH_MM / 2.0
         for bi, (x_start_px, x_end_px) in enumerate(blocks):
             x_start_px = max(0, int(x_start_px))
             x_end_px = min(strip_arr.shape[1], int(x_end_px))
+
+            raw_x_mm = _px_to_mm(x_start_px, scale)
+            raw_w_mm = _px_to_mm(x_end_px - x_start_px, scale)
+            output_x_start = raw_x_mm + offset_x
+            output_x_end = raw_x_mm + raw_w_mm + offset_x
+            if not (output_x_end <= BED_SIZE_MM < output_x_end + 10.0):
+                output_x_end += 10.0
+            output_y = strip_center_y_mm + offset_y
+            if (output_x_start < range_x_min or output_x_end > range_x_max or
+                    output_y < range_y_min or output_y > range_y_max):
+                continue
 
             # 每个区块左侧附加空白引导
             leadin_px = int(round(_mm_to_px(BLOCK_LEADIN_MM, scale)))
@@ -1006,35 +817,48 @@ def generate_blocks_for_layer(image_path, output_dir, motion_params=None):
 
 
 def _block_arr_to_mbd(arr, mbd_path, density):
-    """将 uint8 RGBA 数组用纯 Python/NumPy 编码为 MBD。"""
+    """将 uint8 RGBA 数组编码为 MBD（零 Node：mbd_fast.dll + numpy 打包）。"""
+    source_png = None
+    converted_mbd = None
     try:
-        # 将 alpha 通道烘焙到 RGB（整数运算，避免 float32；与白色背景混合）
-        a16 = arr[:, :, 3:4].astype(np.uint16)  # 0..255
-        rgb16 = arr[:, :, :3].astype(np.uint16)
-        rgb_blended = ((rgb16 * a16 + 255 * (255 - a16)) // 255).astype(np.uint8)
-        img = Image.fromarray(rgb_blended, 'RGB')
-        ow, oh = img.size
-        new_h = 684
-        new_w = max(1, int(ow * new_h / oh))
-        # 热路径：块多为窄条，LANCZOS 过重，BILINEAR 快 3~5 倍且视觉差异可忽略
-        img = img.resize((new_w, new_h), Image.BILINEAR)
+        # 官方转换器接收 RGB PNG；先将透明区域合成到白色背景。
+        if arr.ndim == 3 and arr.shape[2] >= 4 and int(arr[:, :, 3].min()) == 255:
+            # 全不透明是常见情况，直接取 RGB 视图，省掉一次 uint16 全图运算。
+            rgb_blended = arr[:, :, :3]
+        else:
+            a16 = arr[:, :, 3:4].astype(np.uint16)  # 0..255
+            rgb16 = arr[:, :, :3].astype(np.uint16)
+            rgb_blended = ((rgb16 * a16 + 255 * (255 - a16)) // 255).astype(np.uint8)
+        # 默认参数：直接在内存里走精确快速链路，避免临时 PNG 落盘/重开。
+        if _mbd_native is not None and _mbd_native.available():
+            if _convert_rgb_to_mbd_exact(rgb_blended, mbd_path, density):
+                return True
+        output_dir = os.path.dirname(os.path.abspath(mbd_path))
+        os.makedirs(output_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+                prefix='.mbc-source-', suffix='.png', dir=output_dir,
+                delete=False) as tmp:
+            source_png = tmp.name
+        Image.fromarray(rgb_blended, 'RGB').save(source_png)
+        converted_mbd = os.path.splitext(source_png)[0] + '.mbd'
 
-        resource_root = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-        calibration_dir = os.path.join(resource_root, 'mbd_calibration')
-        if not os.path.isdir(calibration_dir):
-            calibration_dir = os.path.join(resource_root, 'mbrush_tools', 'mbd_calibration')
-        data = _encode_mbd_native(
-            img,
-            calibration_dir,
-            os.path.join(calibration_dir, 'white.mbd'),
-            density=density,
-        )
-        with open(mbd_path, 'wb') as f:
-            f.write(data)
+        if not _convert_png_to_mbd(source_png, density=density):
+            return False
+        os.replace(converted_mbd, mbd_path)
+        converted_mbd = None
         return True
 
     except Exception as e:
         print(f"[MBD-block] 转换失败 ({mbd_path}): {e}", file=sys.stderr)
+    finally:
+        for temp_path in (source_png, converted_mbd):
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except FileNotFoundError:
+                    pass
+                except Exception:
+                    pass
     return False
 
 

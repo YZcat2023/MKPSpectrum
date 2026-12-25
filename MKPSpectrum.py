@@ -1,5 +1,19 @@
 import os
 import sys
+import math
+
+# 模块级 Path：CLI 子进程（--mode slice-and-postprocess）在 __main__ 早期就会用到，
+# 之前只在函数内部局部 import，导致 _Path 未定义、配置读取被 except 静默吞掉。
+from pathlib import Path as _Path
+
+
+# mBrush is connected to the U1 through USB Ethernet, not the local Wi-Fi.
+MBRUSH_USB_ADDRESS = '192.168.88.1'
+
+# U1 出厂 SSH：root / snapmaker，无预置公钥；指纹取设备当前 ED25519 主机密钥。
+U1_DEFAULT_SSH_USER = 'root'
+U1_DEFAULT_SSH_PASSWORD = 'snapmaker'
+U1_DEFAULT_SSH_HOSTKEY = 'SHA256:0jrZQX58KXdyohgiK/VAmBM43YYd4jAqsAucgXA7UsY'
 
 # 隐藏 pyinstaller console=True 模式下的控制台窗口
 if sys.platform == 'win32' and getattr(sys, 'frozen', False):
@@ -38,6 +52,17 @@ def _run_headless_postprocess():
     _fh = _logging.FileHandler(_log_path, encoding='utf-8')
     _fh.setFormatter(_logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
     _logger.addHandler(_fh)
+    # 无控制台（PyInstaller windowed / pythonw / 被 Orca 拉起）时 stdout/stderr 为 None，
+    # 下游 GCodeGenerator 里的 print()/traceback.print_exc() 会直接抛 OSError [Errno 22]，
+    # 把真正的错误盖掉。这里统一重定向到本次的日志文件。
+    # 注意：windowed 进程里 sys.stderr 可能不是 None，而是一个写入就抛 OSError(22) 的无效句柄，
+    # 所以这里无条件重定向，而不是只在 None 时才换。
+    try:
+        _log_stream = open(str(_log_path), 'a', encoding='utf-8', buffering=1)
+        _sys.stdout = _log_stream
+        _sys.stderr = _log_stream
+    except Exception:
+        pass
     _logger.info('Headless mode started, args: %s', _sys.argv)
     _log = lambda msg: (_logger.info(msg), None)[1]  # 安全日志函数
 
@@ -59,6 +84,16 @@ def _run_headless_postprocess():
     _debug_mode = bool(_args.debug)
     _logger.info('Debug mode: %s, GCode: %s', _debug_mode, _gcode_path)
 
+    # 新切片器已经原生生成擦嘴塔、喷墨路径和 MBD。旧项目仍可能保存了
+    # --Gcode 后处理命令；再次执行会用过期 pending_slice 重建塔并覆盖本次 ZIP。
+    # 在读取 pending_slice 或写入任何切片结果之前直接保留原生文件。
+    with open(_gcode_path, 'r', encoding='utf-8-sig', errors='replace') as _native_gcode:
+        for _line in _native_gcode:
+            if (_line.startswith(';MKP_SURFACE_START ')
+                    or _line.startswith('; mkp_surface_enabled =')):
+                _logger.info('原生切片已完成，跳过旧版 MKPSpectrum 后处理，保留 GCode 和 MBD。')
+                _sys.exit(0)
+
     # ── 读取主 GUI 写入的待处理信息（OBJ路径等）──
     _pending_path = _Path.home() / 'Documents' / 'MKPSpectrum' / 'pending_slice.json'
     _obj_path = None
@@ -66,6 +101,7 @@ def _run_headless_postprocess():
     _output_dir = str(_Path.home() / 'Documents' / 'MKPSpectrum' / 'Temp' / 'Texture' / 'Preview')
     _layer_height = 0.2
     _resolution = 4000
+    _wipe_tower_position = None
     _has_pending = False
     if _pending_path.exists():
         try:
@@ -74,6 +110,10 @@ def _run_headless_postprocess():
             _obj_path = _pending.get('obj')
             _layer_height = _pending.get('layer_height', _layer_height)
             _resolution = _pending.get('resolution', _resolution)
+            _wipe_tower = _pending['wipe_tower']
+            _wipe_tower_position = (float(_wipe_tower['x']), float(_wipe_tower['y']))
+            if not all(math.isfinite(v) for v in _wipe_tower_position):
+                raise ValueError('擦嘴塔坐标必须是有限数值')
             _has_pending = True
             _logger.info('[后处理] 读取 pending_slice: obj=%s, layer_height=%s, resolution=%s',
                          _obj_path, _layer_height, _resolution)
@@ -168,10 +208,42 @@ def _run_headless_postprocess():
             try:
                 with open(_Path.home() / 'Documents' / 'MKPSpectrum' / 'printer_settings.json', 'r', encoding='utf-8') as _f:
                     _ps = _json.load(_f)
-                _head_ip = _ps.get('headAddress', '') or '192.168.1.8'
-                _motion_params['head_ip'] = _head_ip
+                _motion_params['head_ip'] = MBRUSH_USB_ADDRESS
+                _range = _ps.get('inkjetRange') or {'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250}
+                _motion_params['inkjet_range'] = _range
             except Exception:
-                _motion_params['head_ip'] = '192.168.1.8'
+                _motion_params['head_ip'] = MBRUSH_USB_ADDRESS
+            # 喷墨配置（与 CLI 模式一致）：偏移/浓度/速度/剪切/CMY 必须进纹理切片，
+            # 否则 3D 纹理打印会用默认值 —— 参数“看着读了其实没生效”。
+            try:
+                _cfg_dir3 = _Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
+                _cfg_raw3 = str(getattr(_args, 'Config', '') or 'MKP standard')
+                _cfg_p3 = _Path(_cfg_raw3) if os.path.isfile(_cfg_raw3) else _cfg_dir3 / (_cfg_raw3 + '.json')
+                _logger.info('[纹理切片] 喷墨配置: %s', _cfg_p3.name)
+                if _cfg_p3.exists():
+                    with open(_cfg_p3, 'r', encoding='utf-8') as _cf3:
+                        _cfg3 = _json.load(_cf3)
+                    _ij3 = (_cfg3.get('inkjet') or {})
+                    _off3 = (_ij3.get('offset') or {})
+                    _motion_params['offset_x'] = float(_off3.get('x', 0) or 0)
+                    _motion_params['offset_y'] = float(_off3.get('y', 0) or 0)
+                    _motion_params['print_speed'] = float(_ij3.get('speed', 20) or 20)
+                    _motion_params['inkjet_density'] = int(float(_ij3.get('density', 0.5) or 0.5) * 100)
+                    _motion_params['shear_mm'] = float(_ij3.get('shear_mm', 0) or 0)
+                    _cmy3 = (_ij3.get('cmy') or {})
+                    _motion_params['cmy_c'] = float(_cmy3.get('c', 1.0))
+                    _motion_params['cmy_m'] = float(_cmy3.get('m', 1.0))
+                    _motion_params['cmy_y'] = float(_cmy3.get('y', 1.0))
+                    _motion_params['cmy_saturation'] = float(_cmy3.get('saturation', 0.0))
+                    _motion_params['cmy_brightness'] = float(_cmy3.get('brightness', 0.0))
+                    _motion_params['contrast'] = float(_ij3.get('contrast', 1.0))
+                    _logger.info('[纹理切片] 参数: density=%s%% speed=%s shear=%smm cmy=%s',
+                                 _motion_params['inkjet_density'], _motion_params['print_speed'],
+                                 _motion_params['shear_mm'], _cmy3)
+                else:
+                    _logger.warning('[纹理切片] 喷墨配置不存在: %s', _cfg_p3)
+            except Exception as _cfgex:
+                _logger.warning('[纹理切片] 读取喷墨配置失败: %s', _cfgex)
 
             # 优雅取消：run_slice 内部会轮询 slice_cancel.flag，若用户在纹理切片中点终止，
             # 这里会抛 SliceCancelledError，让 headless 进程自行写 cancelled 并 exit 0（而非被 taskkill 强杀）
@@ -266,6 +338,12 @@ def _run_headless_postprocess():
         # 从喷墨配置读取取得/放回宏
         _grab_macro = 'GRAB_INKJET_HEAD'
         _release_macro = 'RELEASE_INKJET_HEAD'
+        _inkjet_speed = 50
+        _repeat_count = 1
+        _dry_time = 3
+        _drying = {'enabled': True, 'speed': 20, 'distance': 1, 'tool': 0, 'temperature': 300}
+        _steelbrush_grab = 'GRAB_STEELBRUSH'
+        _steelbrush_release = 'RELEASE_STEELBRUSH'
         try:
             _config_dir = _Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
             _cfg_raw = _args.Config if _args.Config else 'MKP standard'
@@ -280,28 +358,25 @@ def _run_headless_postprocess():
                 _ij = _cfg.get('inkjet', {})
                 _grab_macro = _ij.get('grab_macro', _grab_macro) or _grab_macro
                 _release_macro = _ij.get('release_macro', _release_macro) or _release_macro
+                _steelbrush_grab = _ij.get('steelbrush_grab_macro', _steelbrush_grab) or _steelbrush_grab
+                _steelbrush_release = _ij.get('steelbrush_release_macro', _steelbrush_release) or _steelbrush_release
                 _inkjet_speed = _ij.get('speed', 50)
                 _repeat_count = int(_ij.get('repeat_count', 1))
                 _dry_time = int(_ij.get('dry_time', 3))
+                _drying.update(_ij.get('drying') or {})
         except Exception:
             _inkjet_speed = 50
             _repeat_count = 1
             _dry_time = 3
-        # 从 printer_settings.json 读取喷墨机 IP
-        _mbrush_ip = '192.168.1.8'
-        try:
-            _ps_path = _Path.home() / 'Documents' / 'MKPSpectrum' / 'printer_settings.json'
-            if _ps_path.exists():
-                with open(_ps_path, 'r', encoding='utf-8') as _pf:
-                    _ps = _json.load(_pf)
-                _mbrush_ip = _ps.get('headAddress', _mbrush_ip) or _mbrush_ip
-        except Exception:
-            pass
         process_gcode(_gcode_out_path, output_path=_final_output, params=_params, est=_est,
                       grab_macro=_grab_macro, release_macro=_release_macro,
                       inkjet_layers=_inkjet_dict if _inkjet_dict else None,
-                      inkjet_speed=_inkjet_speed, mbrush_ip=_mbrush_ip,
-                      repeat_count=_repeat_count, dry_time=_dry_time)
+                      inkjet_speed=_inkjet_speed, mbrush_ip=MBRUSH_USB_ADDRESS,
+                      repeat_count=_repeat_count, dry_time=_dry_time,
+                      drying_enabled=bool(_drying.get('enabled', False)),
+                      drying_speed=_drying.get('speed', 20), drying_distance=_drying.get('distance', 1),
+                      drying_tool=_drying.get('tool', 0), drying_temperature=_drying.get('temperature', 300),
+                      wipe_tower_position=_wipe_tower_position)
 
         # 把后处理结果复制回 Orca 的原始临时文件路径，让 Orca 认为后处理完成
         if _final_output != _gcode_path:
@@ -345,7 +420,10 @@ def _run_headless_postprocess():
     _sys.exit(0)
 
 # ── 检测 OrcaSlicer 后处理调用 ──
-if '--Gcode' in sys.argv:
+# 必须带 __name__ 守卫：纹理切片/条带切割用 multiprocessing(spawn)，Windows 上每个 worker
+# 都会重新 import 本模块；若无守卫，子进程会再跑一遍 _run_headless_postprocess()，
+# 引发进程风暴 → 图层 PNG 根本写不出来、条带全部报 FileNotFoundError。
+if __name__ == '__main__' and '--Gcode' in sys.argv:
     _run_headless_postprocess()
     # 不会执行到下面
 
@@ -377,6 +455,9 @@ def _run_cli_mode():
     _parser.add_argument('--output', required=True, help='输出目录')
     _parser.add_argument('--layer_height', type=float, default=0.2)
     _parser.add_argument('--resolution', type=int, default=4000)
+    _parser.add_argument('--wipe_tower_x', type=float, default=None)
+    _parser.add_argument('--wipe_tower_y', type=float, default=None)
+    _parser.add_argument('--Config', default='MKP standard', help='喷墨配置名（Printsetting/*.json）')
     _args = _parser.parse_args()
 
     def _emit(msg_type, data):
@@ -400,7 +481,9 @@ def _run_cli_mode():
         _motion_params = {}
         try:
             _config_dir = _Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
-            _cfg_path = _config_dir / 'MKP standard.json'
+            _cfg_raw = str(getattr(_args, 'Config', '') or 'MKP standard')
+            _cfg_path = _Path(_cfg_raw) if os.path.isfile(_cfg_raw) else _config_dir / (_cfg_raw + '.json')
+            print('[纹理切片] 喷墨配置: {}'.format(_cfg_path.name), flush=True)
             if _cfg_path.exists():
                 with open(_cfg_path, 'r', encoding='utf-8') as _cf:
                     _cfg = _json.load(_cf)
@@ -428,9 +511,11 @@ def _run_cli_mode():
             if _ps_path.exists():
                 with open(_ps_path, 'r', encoding='utf-8') as _f:
                     _ps = _json.load(_f)
-                _motion_params['head_ip'] = _ps.get('headAddress', '') or '192.168.1.8'
+                _motion_params['head_ip'] = MBRUSH_USB_ADDRESS
+                _motion_params['inkjet_range'] = _ps.get('inkjetRange') or {
+                    'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250}
         except Exception:
-            _motion_params['head_ip'] = '192.168.1.8'
+            _motion_params['head_ip'] = MBRUSH_USB_ADDRESS
 
         # 从 GCode 注释中提取真实的层高（优先于前端 --layer_height 传值）
         _slice_layer_height = _args.layer_height
@@ -444,7 +529,7 @@ def _run_cli_mode():
         except Exception:
             pass
 
-        _cli_cancel = Path.home() / 'Documents' / 'MKPSpectrum' / 'slice_cancel.flag'
+        _cli_cancel = _Path.home() / 'Documents' / 'MKPSpectrum' / 'slice_cancel.flag'
         def _cli_cancelled():
             try:
                 return _cli_cancel.exists()
@@ -523,6 +608,10 @@ def _run_cli_mode():
         # 从喷墨配置读取取得/放回宏
         _grab_macro = 'GRAB_INKJET_HEAD'
         _release_macro = 'RELEASE_INKJET_HEAD'
+        _inkjet_speed = 50
+        _repeat_count = 1
+        _dry_time = 3
+        _drying = {'enabled': True, 'speed': 20, 'distance': 1, 'tool': 0, 'temperature': 300}
         try:
             _config_dir = _Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
             _cfg_raw = getattr(_args, 'Config', 'MKP standard')
@@ -539,25 +628,21 @@ def _run_cli_mode():
                 _inkjet_speed = _ij.get('speed', 50)
                 _repeat_count = int(_ij.get('repeat_count', 1))
                 _dry_time = int(_ij.get('dry_time', 3))
+                _drying.update(_ij.get('drying') or {})
         except Exception:
             _inkjet_speed = 50
             _repeat_count = 1
             _dry_time = 3
-        # 从 printer_settings.json 读取喷墨机 IP
-        _mbrush_ip2 = '192.168.1.8'
-        try:
-            _ps_path = _Path.home() / 'Documents' / 'MKPSpectrum' / 'printer_settings.json'
-            if _ps_path.exists():
-                with open(_ps_path, 'r', encoding='utf-8') as _pf:
-                    _ps = _json.load(_pf)
-                _mbrush_ip2 = _ps.get('headAddress', _mbrush_ip2) or _mbrush_ip2
-        except Exception:
-            pass
         process_gcode(_args.gcode, output_path=_final_output, params=_params, est=_est,
                       grab_macro=_grab_macro, release_macro=_release_macro,
                       inkjet_layers=_inkjet_dict,
-                      inkjet_speed=_inkjet_speed, mbrush_ip=_mbrush_ip2,
-                      repeat_count=_repeat_count, dry_time=_dry_time)
+                      inkjet_speed=_inkjet_speed, mbrush_ip=MBRUSH_USB_ADDRESS,
+                      repeat_count=_repeat_count, dry_time=_dry_time,
+                      drying_enabled=bool(_drying.get('enabled', False)),
+                      drying_speed=_drying.get('speed', 20), drying_distance=_drying.get('distance', 1),
+                      drying_tool=_drying.get('tool', 0), drying_temperature=_drying.get('temperature', 300),
+                      wipe_tower_position=(_args.wipe_tower_x, _args.wipe_tower_y)
+                      if _args.wipe_tower_x is not None and _args.wipe_tower_y is not None else None)
 
         _emit('result', {
             'success': True,
@@ -571,7 +656,8 @@ def _run_cli_mode():
         _cli_logger.exception('CLI mode error')
         _sys.exit(1)
 
-if '--mode' in sys.argv:
+# 同上：worker 子进程会重新 import 本模块，必须用 __name__ 守卫避免递归进入 CLI 模式。
+if __name__ == '__main__' and '--mode' in sys.argv:
     _run_cli_mode()
     sys.exit(0)
 # ── End CLI mode ──────────────────────────────────────────────────
@@ -588,6 +674,7 @@ import tempfile
 import threading
 import platform
 import requests
+import shlex
 from pathlib import Path
 from datetime import datetime
 import winreg
@@ -646,7 +733,7 @@ class ModelAPI:
         if not pid:
             return False
         if sys.platform == 'win32':
-            # taskkill /T 会递归杀子进程（包括 Pool/Node 子进程）
+            # taskkill /T 会递归杀子进程（包括切片子进程的 Pool 线程宿主）
             try:
                 subprocess.run(
                     ['taskkill', '/PID', str(pid), '/T', '/F'],
@@ -669,7 +756,7 @@ class ModelAPI:
         """杀掉 OrcaSlicer 调起的外部后处理进程（MKPSpectrum.exe --Gcode / --mode slice-and-postprocess）。
 
         这类进程不是 self._slice_proc，旧的 texture_slice_cancel 完全管不到，
-        所以用户点终止后后台 exe 仍在跑。必须用 taskkill /T 连同其 Pool/Node 子进程一起杀掉。
+        所以用户点终止后后台 exe 仍在跑。必须用 taskkill /T 连同它的线程池宿主进程一起杀掉。
 
         修复：之前依赖 WMI CommandLine 枚举，常因权限/引号/截断取不到，导致
         “另一个 MKPSpectrum.exe 没被关掉”。现改为三重兜底：
@@ -1180,6 +1267,31 @@ class ModelAPI:
             traceback.print_exc()
             return None
 
+    def save_text_file_dialog(self, content, default_name='toolpath.gcode', file_types=None):
+        """保存文本文件（刀路 G-code 等），弹出系统另存为对话框。"""
+        try:
+            if self.window is None:
+                return {'success': False, 'error': 'window 未设置'}
+            if isinstance(file_types, str):
+                file_types = [file_types]
+            result = self.window.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=default_name or 'toolpath.gcode',
+                file_types=file_types or ['G-code (*.gcode;*.nc;*.tap)', 'All files (*.*)']
+            )
+            if not result:
+                return {'success': False, 'cancelled': True}
+            file_path = result[0] if isinstance(result, (list, tuple)) else result
+            if not file_path:
+                return {'success': False, 'cancelled': True}
+            with open(file_path, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(content)
+            return {'success': True, 'path': file_path}
+        except Exception as e:
+            print(f'保存文本文件失败: {e}')
+            traceback.print_exc()
+            return {'success': False, 'error': str(e)}
+
     def load_model(self, file_info):
         try:
             print(f"load_model 被调用, file_info 类型: {type(file_info)}")
@@ -1394,17 +1506,56 @@ class ModelAPI:
             return {'success': False, 'error': str(e), 'files': []}
 
     def save_print_setting(self, name, data_str):
-        """保存喷墨配置文件"""
+        """保存喷墨配置文件；保存即视为“当前配置”，后续切片立刻用它。"""
         try:
             settings_dir = self._get_print_settings_dir()
             data = json.loads(data_str) if isinstance(data_str, str) else data_str
             fpath = os.path.join(settings_dir, name + '.json')
             with open(fpath, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-            print(f"喷墨配置已保存: {fpath}")
+            self._current_inkjet_config = name
+            print(f"喷墨配置已保存(并设为当前): {fpath}")
             return {'success': True}
         except Exception as e:
             print(f"保存喷墨配置失败: {e}")
+            traceback.print_exc()
+            return {'success': False, 'error': str(e)}
+
+    def save_config_inkjet_macros(self, name, macros_str):
+        """Only update the four inkjet macros of one config; read-modify-write."""
+        try:
+            if not name:
+                return {'success': False, 'error': 'no config name'}
+            macros = json.loads(macros_str) if isinstance(macros_str, str) else macros_str
+            settings_dir = self._get_print_settings_dir()
+            fpath = os.path.join(settings_dir, name + '.json')
+            if not os.path.exists(fpath):
+                return {'success': False, 'error': 'config not found'}
+            data = {}
+            with open(fpath, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+            ij = data.get('inkjet')
+            if not isinstance(ij, dict):
+                ij = {}
+            mapping = {
+                'steelbrush_grab_macro': 'brushGrab',
+                'steelbrush_release_macro': 'brushRelease',
+                'grab_macro': 'headGrab',
+                'release_macro': 'headRelease',
+            }
+            for key, src in mapping.items():
+                val = (macros.get(src) or '').strip()
+                if val:
+                    ij[key] = val
+            data['inkjet'] = ij
+            with open(fpath, 'w', encoding='utf-8') as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+            print('inkjet macros saved: ' + fpath)
+            return {'success': True, 'path': fpath}
+        except Exception as e:
+            print('save inkjet macros failed: ' + str(e))
             traceback.print_exc()
             return {'success': False, 'error': str(e)}
 
@@ -1461,6 +1612,7 @@ class ModelAPI:
                     existing = {}
 
             merged = {**existing, **new_settings}
+            merged.pop('headAddress', None)
 
             with open(path, 'w', encoding='utf-8') as f:
                 json.dump(merged, f, indent=2, ensure_ascii=False)
@@ -1475,6 +1627,20 @@ class ModelAPI:
         """从文件加载软件设置"""
         try:
             path = self._get_settings_path()
+            def _installer_default_language():
+                if sys.platform != 'win32':
+                    return 'zh-CN'
+                try:
+                    import winreg
+                    with winreg.OpenKey(
+                        winreg.HKEY_LOCAL_MACHINE,
+                        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\MKPSpectrum"
+                    ) as key:
+                        value, _ = winreg.QueryValueEx(key, "NSIS:Language")
+                    return 'en-US' if str(value) == '1033' else 'zh-CN'
+                except Exception:
+                    return 'zh-CN'
+
             if not os.path.exists(path):
                 print(f"设置文件不存在，使用默认值: {path}")
                 return {
@@ -1488,17 +1654,26 @@ class ModelAPI:
                         'orcaSlicerPath': '',
                         'snapmakerOrcaPath': '',
                         'gcodeSlicerType': 'orcaslicer',
-                        'textureResolution': 1024
+                        'textureResolution': 1024,
+                        'language': _installer_default_language()
                     }
                 }
             with open(path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
+            settings.setdefault('language', _installer_default_language())
             print(f"设置已从 {path} 加载")
             return {'success': True, 'settings': settings}
         except Exception as e:
             print(f"加载设置失败: {e}")
             traceback.print_exc()
             return {'success': False, 'error': str(e), 'settings': None}
+
+    def get_initial_language(self):
+        """Return the language to use before the first UI paint."""
+        result = self.load_settings()
+        if result.get('success') and result.get('settings'):
+            return {'success': True, 'language': result['settings'].get('language', 'zh-CN')}
+        return {'success': False, 'language': 'zh-CN', 'error': result.get('error', '')}
 
     def load_printer_settings(self):
         """从 Documents/MKPSpectrum/printer_settings.json 加载打印机设置"""
@@ -1511,11 +1686,13 @@ class ModelAPI:
                     'settings': {
                         'bedSize': {'x': 270, 'y': 270, 'z': 270},
                         'printerAddress': '',
-                        'headAddress': ''
+                        'sshHostKeyFingerprint': '',
+                        'inkjetRange': {'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250}
                     }
                 }
             with open(path, 'r', encoding='utf-8') as f:
                 settings = json.load(f)
+            settings.setdefault('inkjetRange', {'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250})
             print(f"打印机设置已从 {path} 加载")
             return {'success': True, 'settings': settings}
         except Exception as e:
@@ -1527,6 +1704,14 @@ class ModelAPI:
         """保存打印机设置到文件（合并模式）"""
         try:
             new_settings = json.loads(settings_str) if isinstance(settings_str, str) else settings_str
+            inkjet_range = new_settings.get('inkjetRange')
+            if inkjet_range is not None:
+                vals = {k: float(inkjet_range[k]) for k in ('xMin', 'xMax', 'yMin', 'yMax')}
+                if not all(math.isfinite(v) for v in vals.values()):
+                    raise ValueError('喷墨范围必须是有限数值')
+                if vals['xMin'] >= vals['xMax'] or vals['yMin'] >= vals['yMax']:
+                    raise ValueError('喷墨范围最小值必须小于最大值')
+                new_settings['inkjetRange'] = vals
             path = self._get_printer_settings_path()
 
             existing = {}
@@ -1926,7 +2111,8 @@ class ModelAPI:
         command = '"{}" --Config "{}" --Gcode'.format(exe_path, config_path)
         return {'success': True, 'command': command}
 
-    def write_pending_slice(self, obj_path, layer_height=0.2, resolution=4000, focus_mm=None):
+    def write_pending_slice(self, obj_path, layer_height=0.2, resolution=4000, focus_mm=None,
+                            wipe_tower=None):
         """在触发 OrcaSlicer 前写入待处理信息，供后台子进程读取。
         若传入 focus_mm（前端算好的模型聚焦区 + padding，OBJ 空间 mm），
         同时算出聚焦缩放指导并写入 slice_focus.json，供预览预放大使用。
@@ -1949,10 +2135,17 @@ class ModelAPI:
                 self._slice_focus_guide = self._compute_focus_guide(obj_path, focus_mm, resolution)
                 self._save_focus_guide(self._slice_focus_guide)
                 print(f'[write_pending_slice] 已写入聚焦指导: {self._slice_focus_guide}')
+            if not isinstance(wipe_tower, dict):
+                raise ValueError('前端未提供擦嘴塔位置')
+            tower_x = float(wipe_tower['x'])
+            tower_y = float(wipe_tower['y'])
+            if not (math.isfinite(tower_x) and math.isfinite(tower_y)):
+                raise ValueError('擦嘴塔坐标必须是有限数值')
             data = {
                 'obj': obj_path,
                 'layer_height': float(layer_height) if layer_height else 0.2,
                 'resolution': int(resolution) if resolution else 4000,
+                'wipe_tower': {'x': tower_x, 'y': tower_y},
             }
             with open(pending_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
@@ -1996,6 +2189,7 @@ class ModelAPI:
                         "speed": 50,
                         "grab_macro": "GRAB_INKJET_HEAD",
                         "release_macro": "RELEASE_INKJET_HEAD",
+                        "drying": {"enabled": True, "speed": 20, "distance": 1, "tool": 0, "temperature": 300},
                         "cmy": {"c": 1.0, "m": 1.0, "y": 1.0, "saturation": 0.0, "brightness": 0.0}
                     }
                 }
@@ -2038,6 +2232,7 @@ class ModelAPI:
             'support interface': 'support',
             'skirt': 'travel',
             'brim': 'outer_wall',
+            'inkjet drying': 'drying',
         }
         COLOR_MAP = {
             'inner_wall': 0x4a9eff,
@@ -2046,6 +2241,7 @@ class ModelAPI:
             'solid': 0xffd43b,
             'support': 0xcc9eff,
             'travel': 0x666666,
+            'drying': 0xff9f43,
         }
 
         layers = []
@@ -2139,7 +2335,7 @@ class ModelAPI:
                 last_e = e_val
 
             if x_val is not None and y_val is not None:
-                if not is_extrude and current_seg_type != 'travel':
+                if not is_extrude and current_seg_type not in ('travel', 'drying'):
                     start_new_segment('travel')
                     current_seg_points.append([x_val, y_val, last_z])
 
@@ -2821,6 +3017,11 @@ class ModelAPI:
                 f'bottom_shell_layers = {bottom_layers}',
                 f'sparse_infill_density = {infill_density}%',
                 f'speed = {print_speed}',
+                # Irregular Klipper mesh needs slicer object polygons at start.
+                # Keep object exclusion and labels enabled in the generated
+                # Orca process profile so EXCLUDE_OBJECT_DEFINE is emitted.
+                'exclude_object = 1',
+                'gcode_label_objects = 1',
                 '',
                 '[filament_settings]',
                 'filament_settings_id = MKPSpectrum_Filament',
@@ -2922,6 +3123,14 @@ class ModelAPI:
 
             layer_height = float(config.get('layer_height', 0.2))
             resolution = int(config.get('resolution', 4000))
+            wipe_tower = config.get('wipe_tower') or {}
+            try:
+                wipe_tower_x = float(wipe_tower['x'])
+                wipe_tower_y = float(wipe_tower['y'])
+                if not (math.isfinite(wipe_tower_x) and math.isfinite(wipe_tower_y)):
+                    raise ValueError('坐标必须是有限数值')
+            except (KeyError, TypeError, ValueError):
+                return {'success': False, 'error': '擦嘴塔位置无效，请重新移动擦嘴塔后再切片'}
 
             # 前端传来的聚焦矩形（OBJ 空间的模型包围盒 + padding，mm）→ 预览图缩放指导
             focus_mm = config.get('focus_mm', None)
@@ -2955,6 +3164,26 @@ class ModelAPI:
             else:
                 cmd = [sys.executable, os.path.abspath(__file__)]
 
+            # 喷墨参数现在由 Orca 预设提供：前端把整组参数随 config 传下来，
+            # 这里落成一份临时配置交给子进程，不再依赖 Printsetting/*.json。
+            cfg_arg = str(config.get('config_name')
+                          or getattr(self, '_current_inkjet_config', None)
+                          or 'MKP standard')
+            inkjet_override = config.get('inkjet')
+            if isinstance(inkjet_override, dict) and inkjet_override:
+                try:
+                    tmp_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp')
+                    os.makedirs(tmp_dir, exist_ok=True)
+                    cfg_tmp = os.path.join(tmp_dir, 'OrcaPreset_inkjet.json')
+                    payload = {'inkjet': inkjet_override,
+                               'wipe_tower': {'x': wipe_tower_x, 'y': wipe_tower_y}}
+                    with open(cfg_tmp, 'w', encoding='utf-8') as _fh:
+                        json.dump(payload, _fh, ensure_ascii=False, indent=2)
+                    cfg_arg = cfg_tmp
+                    print('[纹理切片] 使用 Orca 预设参数: %s' % cfg_tmp, flush=True)
+                except Exception as _e:
+                    print('[纹理切片] 写入预设参数失败，回退配置名: %s' % _e, flush=True)
+
             cmd += [
                 '--mode', 'slice-and-postprocess',
                 '--obj', obj_path,
@@ -2962,6 +3191,9 @@ class ModelAPI:
                 '--output', output_dir,
                 '--layer_height', str(layer_height),
                 '--resolution', str(resolution),
+                '--wipe_tower_x', str(wipe_tower_x),
+                '--wipe_tower_y', str(wipe_tower_y),
+                '--Config', cfg_arg,
             ]
 
             # 启动子进程
@@ -3604,18 +3836,20 @@ class ModelAPI:
             if 'travel_accel' not in motion and self._gcode_params:
                 motion['travel_accel'] = self._gcode_params.get('travel_accel', 500)
 
-            # 喷墨机 IP：从 printer_settings.json 读取
+            # mBrush 固定通过 U1 的 USB 虚拟网卡访问。
             try:
                 ps = self.load_printer_settings()
-                _head_ip = ps.get('settings', {}).get('headAddress', '') or '192.168.1.8'
-                motion['head_ip'] = _head_ip
+                motion['head_ip'] = MBRUSH_USB_ADDRESS
+                motion['inkjet_range'] = ps.get('settings', {}).get('inkjetRange') or {
+                    'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250}
             except Exception:
-                motion['head_ip'] = '192.168.1.8'
+                motion['head_ip'] = MBRUSH_USB_ADDRESS
 
             # 从喷墨配置读取 XY 偏移（喷墨头相对于喷嘴的物理偏移）
             try:
                 config_dir = Path.home() / 'Documents' / 'MKPSpectrum' / 'Printsetting'
-                cfg_path = config_dir / 'MKP standard.json'
+                cfg_name = (params.get('config_name') if isinstance(params, dict) else None) or getattr(self, '_current_inkjet_config', None) or 'MKP standard'
+                cfg_path = config_dir / (str(cfg_name) if str(cfg_name).lower().endswith('.json') else str(cfg_name) + '.json')
                 if cfg_path.exists():
                     with open(cfg_path, 'r', encoding='utf-8') as cf:
                         cfg = json.load(cf)
@@ -3652,57 +3886,8 @@ class ModelAPI:
                 model_regions=model_regions,
             )
 
-            # 强制 MBD 转换 + 打包 _temp.zip
-            if result.get('success') and result.get('layers'):
-                print("开始 MBD 转换...")
-                from strip_processor import generate_blocks_for_layer
-                from concurrent.futures import ThreadPoolExecutor, as_completed
-                import zipfile as _zipfile
-
-                segment_dir = os.path.join(output_dir, 'Segment')
-                temp_dir = os.path.join(segment_dir, '_temp')
-                for d in [temp_dir]:
-                    if os.path.exists(d):
-                        shutil.rmtree(d, ignore_errors=True)
-                    os.makedirs(d, exist_ok=True)
-
-                mbd_workers = min(4, max(1, multiprocessing.cpu_count() or 1))
-                print(f"[texture_generate_strips] MBD 转换线程数: {mbd_workers}")
-                mbd_total = 0
-                mbd_futures = {}
-                with ThreadPoolExecutor(max_workers=mbd_workers) as mbd_pool:
-                    for name in result['layers']:
-                        layer_dir = os.path.join(temp_dir, name)
-                        os.makedirs(layer_dir, exist_ok=True)
-                        png_path = os.path.join(preview_dir, f"{name}.png")
-                        fut = mbd_pool.submit(generate_blocks_for_layer, png_path, layer_dir, motion if motion else None)
-                        mbd_futures[fut] = name
-
-                    done = 0
-                    for fut in as_completed(mbd_futures):
-                        name = mbd_futures[fut]
-                        done += 1
-                        try:
-                            r = fut.result()
-                            mbd_total += r.get('blocks', 0)
-                        except Exception:
-                            pass
-                        if done % 10 == 0 or done <= 2 or done == len(result['layers']):
-                            print(f"  MBD {done}/{len(result['layers'])}  {name}")
-
-                print(f"MBD 转换完成: {mbd_total} 个文件")
-
-                # 打包 _temp.zip 到 GCode 输出目录（与 uploaded GCode 同级）
-                _gcode_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Gcode')
-                os.makedirs(_gcode_dir, exist_ok=True)
-                zip_path = os.path.join(_gcode_dir, '_temp.zip')
-                with _zipfile.ZipFile(zip_path, 'w', _zipfile.ZIP_DEFLATED) as zf:
-                    for root, dirs, files in os.walk(temp_dir):
-                        for fn in files:
-                            fp = os.path.join(root, fn)
-                            zf.write(fp, os.path.relpath(fp, temp_dir))
-                print(f"已打包: {zip_path}")
-                result['zip_path'] = zip_path
+            # 只是 PNG 条带：MBD 转换与 _temp.zip 打包不在用户机上做，
+            # 交给后端/设备侧统一转换。
 
             return result
 
@@ -3711,6 +3896,49 @@ class ModelAPI:
             import traceback
             traceback.print_exc()
             return {'success': False, 'error': str(e)}
+
+    def load_preview_meta(self):
+        """3D 喷墨截面的定位信息：每层图的像素尺寸、在床面上的位置、切在哪一层 Z。"""
+        try:
+            import json as _json
+            preview_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Texture/Preview')
+            meta_path = os.path.join(preview_dir, 'preview_meta.json')
+            if not os.path.exists(meta_path):
+                return {'success': True, 'meta': None}
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                meta = _json.load(f)
+            return {'success': True, 'meta': meta}
+        except Exception as e:
+            print(f"读取截面定位信息失败: {e}")
+            return {'success': False, 'meta': None, 'error': str(e)}
+
+    def load_preview_ink_image(self, file_name):
+        """按文件名懒加载一张 3D 截面图（base64），给预览视图的叠加层用。"""
+        import base64
+        import io as _io
+        try:
+            from PIL import Image
+            name = os.path.basename(str(file_name or ''))
+            if not name.lower().startswith('layer_') or not name.lower().endswith('.png'):
+                return {'success': False, 'error': '文件名不合法', 'image': None}
+            preview_dir = os.path.expanduser('~/Documents/MKPSpectrum/Temp/Texture/Preview')
+            path = os.path.join(preview_dir, name)
+            if not os.path.exists(path):
+                return {'success': False, 'error': '图片不存在', 'image': None}
+            img = Image.open(path)
+            w, h = img.size
+            if w > 1200:
+                ratio = 1200.0 / w
+                img = img.resize((1200, max(1, int(h * ratio))), Image.LANCZOS)
+            buf = _io.BytesIO()
+            img.save(buf, format='PNG')
+            img.close()
+            b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+            buf.close()
+            return {'success': True, 'image': f'data:image/png;base64,{b64}', 'file': name}
+        except Exception as e:
+            print(f"加载截面图失败 ({file_name}): {e}")
+            return {'success': False, 'error': str(e), 'image': None}
 
     def load_preview_images(self):
         """从 Temp/Texture/Preview 获取切片预览图片信息（仅计数，不加载图片数据）"""
@@ -3759,9 +3987,9 @@ class ModelAPI:
             fpath = os.path.join(preview_dir, png_files[index])
             img = Image.open(fpath)
             w, h = img.size
-            if w > 1000:
-                ratio = 1000.0 / w
-                img = img.resize((1000, int(h * ratio)), Image.LANCZOS)
+            if w > 1600:
+                ratio = 1600.0 / w
+                img = img.resize((1600, int(h * ratio)), Image.LANCZOS)
             buf = io.BytesIO()
             img.save(buf, format='PNG')
             img.close()
@@ -3812,32 +4040,874 @@ class ModelAPI:
         """测试打印机Fluidd"""
         return self.test_connection(address, role='printer')
 
-    def test_head_mbrush(self, address):
-        """测试喷墨头Mbrush"""
-        return self.test_connection(address, role='head')
+    def test_head_mbrush(self, printer_address=None):
+        """通过 U1 的 USB 网络测试固定地址的 mBrush。"""
+        try:
+            address = (printer_address or '').strip()
+            if not address:
+                settings = self.load_printer_settings()
+                address = (settings.get('settings') or {}).get('printerAddress', '').strip()
+            if not address:
+                return {'success': False, 'message': '请先配置 U1 地址'}
+            ip = address.split(':')[0]
+            plink = r'C:\Program Files\PuTTY\plink.exe'
+            if not os.path.exists(plink):
+                return {'success': False, 'message': '未找到 PuTTY plink.exe'}
+            remote_command = (
+                'if [ -x /usr/local/sbin/mbrush-usb-network ]; then '
+                '/usr/local/sbin/mbrush-usb-network usb0; '
+                'else ip link set usb0 up && '
+                '(ip -4 addr show dev usb0 | grep -q "inet 192.168.88." || '
+                'udhcpc -i usb0 -n -q -t 3 -T 2 >/dev/null 2>&1); fi; '
+                f'ip route get {MBRUSH_USB_ADDRESS} | grep -q "dev usb0 " && '
+                f'wget -qO- -T 5 http://{MBRUSH_USB_ADDRESS}/cgi-bin/cmd?cmd=get_info'
+            )
+            ssh_args = [
+                plink, '-batch', '-no-antispoof', *self._u1_ssh_auth(), '-hostkey',
+                self._u1_session_hostkey(ip)
+            ]
+            result = subprocess.run(
+                [*ssh_args, f'root@{ip}', remote_command],
+                capture_output=True, text=True, timeout=20)
+            if result.returncode == 0 and '"info"' in result.stdout:
+                return {'success': True, 'message': 'OK'}
+            if 'host key' in result.stderr.lower() or 'FATAL ERROR' in result.stderr:
+                return {'success': False, 'message': 'SSH 主机密钥验证失败'}
+            if 'Access denied' in result.stderr:
+                return {'success': False, 'message': 'U1 SSH 认证失败'}
+            if 'Network error' in result.stderr:
+                return {'success': False, 'message': '无法连接 U1 SSH'}
+            return {'success': False, 'message': 'U1 无法访问 mBrush USB'}
+        except subprocess.TimeoutExpired:
+            return {'success': False, 'message': '超时'}
+        except Exception as e:
+            print(f'mBrush USB 连接测试异常: {e}')
+            return {'success': False, 'message': str(e)}
+
+    def _u1_ssh_auth(self):
+        """plink/pscp 的认证参数：默认 U1 出厂 root 密码，配置页可覆盖。"""
+        try:
+            result = self.load_printer_settings()
+            settings = (result.get('settings') or {}) if result.get('success') else {}
+        except Exception:
+            settings = {}
+        password = str(settings.get('sshPassword') or '').strip() or U1_DEFAULT_SSH_PASSWORD
+        return ['-pw', password]
+
+    def _u1_session_hostkey(self, ip):
+
+        """Return only a user-pinned U1 host-key fingerprint; never trust a live probe."""
+        import re
+        result = self.load_printer_settings()
+        settings = (result.get('settings') or {}) if result.get('success') else {}
+        fingerprint = str(settings.get('sshHostKeyFingerprint') or '').strip()
+        if not re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}=?', fingerprint):
+            # 出厂 U1 没有预置公钥，用默认 root 密码即可；主机指纹在首次连接时
+            # 记录一次并保存，重刷后指纹一变就会拒绝，避免静默连到冒充者。
+            fingerprint = self._u1_learn_hostkey(ip)
+        return fingerprint
+
+    def _u1_learn_hostkey(self, ip):
+        """首次连接记录主机指纹（TOFU），之后同一地址固定使用记录值。"""
+        import re as _re
+        store_path = Path.home() / 'Documents' / 'MKPSpectrum' / 'u1_hostkeys.json'
+        store = {}
+        try:
+            if store_path.exists():
+                store = json.loads(store_path.read_text(encoding='utf-8')) or {}
+        except Exception:
+            store = {}
+        cached = str(store.get(ip) or '').strip()
+        if _re.fullmatch(r'SHA256:[A-Za-z0-9+/]{43}=?', cached):
+            return cached
+        try:
+            scan = subprocess.run(['ssh-keyscan', '-t', 'ed25519', '-T', '5', ip],
+                                  capture_output=True, text=True, timeout=12)
+            text = (scan.stdout or '').strip()
+            if text:
+                tmp = store_path.with_name('u1_hostkey_scan.tmp')
+                tmp.write_text(text + '\n', encoding='ascii', errors='ignore')
+                fp = subprocess.run(['ssh-keygen', '-lf', str(tmp), '-E', 'sha256'],
+                                    capture_output=True, text=True, timeout=10)
+                m = _re.search(r'SHA256:[A-Za-z0-9+/]{43}=?', fp.stdout or '')
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                if m:
+                    store[ip] = m.group(0)
+                    store_path.parent.mkdir(parents=True, exist_ok=True)
+                    store_path.write_text(
+                        json.dumps(store, ensure_ascii=False, indent=2), encoding='utf-8')
+                    print(f'[u1] 首次记录主机指纹 {ip} -> {m.group(0)}')
+                    return m.group(0)
+        except Exception as e:
+            print(f'[u1] 读取主机指纹失败: {e}')
+        print('[u1] 未能读取主机指纹，回退内置默认值')
+        return U1_DEFAULT_SSH_HOSTKEY
+
+    def _paxx12_firmware_config_api(self, ip, method, path, timeout):
+        """Use the public Firmware Config route and honor its authentication."""
+        allowed = {
+            ('GET', '/api/settings'),
+            ('POST', '/api/settings/bed_leveling_force/adaptive'),
+        }
+        if (method.upper(), path) not in allowed:
+            return {'success': False, 'message': '不支持的固件配置操作'}
+        try:
+            response = requests.request(
+                method.upper(), f'http://{ip}/firmware-config{path}',
+                timeout=(8, timeout), allow_redirects=False,
+            )
+            if response.status_code in (401, 403):
+                return {
+                    'success': False,
+                    'message': '固件配置要求登录，请先通过 Firmware Config 完成授权；未改动设备。',
+                }
+            if response.status_code != 200:
+                return {
+                    'success': False,
+                    'message': f'Firmware Config HTTP {response.status_code}',
+                }
+            if 'text/html' in response.headers.get('Content-Type', '').lower():
+                return {
+                    'success': False,
+                    'message': '设备返回了网页而非 Firmware Config 设置接口。'
+                               '当前入口未正确部署或启用，不能通过此入口启用区域调平。',
+                }
+            return {'success': True, 'output': response.text}
+        except requests.RequestException as e:
+            return {'success': False, 'message': f'Firmware Config 访问失败: {e}'}
+
+    def _get_paxx12_print_state(self, ip):
+        """Read print state using the public Moonraker route."""
+        try:
+            response = requests.get(
+                f'http://{ip}/printer/objects/query?print_stats',
+                timeout=8, allow_redirects=False,
+            )
+            if response.status_code != 200:
+                return {'success': False, 'message': f'Moonraker HTTP {response.status_code}'}
+            payload = response.json()
+            state = payload.get('result', {}).get('status', {}).get('print_stats', {}).get('state')
+            if not state:
+                return {'success': False, 'message': 'Moonraker 未返回打印状态'}
+            return {'success': True, 'state': str(state).strip().lower()}
+        except Exception as e:
+            return {'success': False, 'message': f'读取打印机状态失败: {e}'}
+
+    def get_regional_mesh_status(self, address):
+        """Read status only; never start calibration or change a running job."""
+        ip = address.strip().split(':')[0]
+        if not ip:
+            return {'success': False, 'message': '请先填写打印机地址'}
+        state = self._get_paxx12_print_state(ip)
+        mesh = self._get_paxx12_bed_level_setting(ip)
+        idle = state.get('success') and state.get('state') in (
+            'standby', 'complete', 'cancelled')
+        profile_ready = self._local_paxx_adaptive_mesh_profile_ready()
+        enabled = mesh.get('success') and mesh.get('current') == 'adaptive'
+        messages = []
+        if state.get('success'):
+            messages.append('打印机状态：' + state['state'])
+        else:
+            messages.append(state.get('message', '无法读取打印机状态'))
+        if mesh.get('success'):
+            labels = {'adaptive': '区域调平', 'force': '全床调平', 'disabled': '关闭强制调平'}
+            messages.append('固件设置：' + labels.get(mesh['current'], mesh['current']))
+        else:
+            messages.append(mesh.get('message', '无法读取区域调平设置'))
+        messages.append('本机切片预设：' + ('已启用' if profile_ready else '尚未启用'))
+        if not idle:
+            messages.append('当前不允许安装或重启，请等待打印机空闲')
+        return {
+            'success': True, 'enabled': bool(enabled),
+            'profile_ready': profile_ready,
+            'can_install': bool(idle and mesh.get('success')),
+            'message': '；'.join(messages),
+        }
+
+    def _get_paxx12_bed_level_setting(self, ip):
+        """Read bed-level preference through Paxx12's supported API."""
+        try:
+            response = self._paxx12_firmware_config_api(
+                ip, 'GET', '/api/settings', timeout=10
+            )
+            if not response.get('success'):
+                return response
+            payload = json.loads(response.get('output') or '{}')
+            group = payload.get('print_preferences') or {}
+            items = group.get('items') or []
+            setting = next(
+                (item for item in items if item.get('id') == 'bed_leveling_force'),
+                None,
+            )
+            if not setting:
+                return {
+                    'success': False,
+                    'message': '当前固件未提供受支持的 bed_leveling_force 设置'
+                }
+            options = setting.get('options') or {}
+            if 'adaptive' not in options:
+                return {
+                    'success': False,
+                    'message': '当前固件未提供 Force Adaptive Mesh 选项'
+                }
+            current = str(setting.get('current') or '').strip().lower()
+            if current not in ('adaptive', 'force', 'disabled'):
+                return {
+                    'success': False,
+                    'message': f'固件返回了未知调平状态: {current or "empty"}'
+                }
+            return {'success': True, 'current': current}
+        except (ValueError, TypeError, AttributeError) as e:
+            return {
+                'success': False,
+                'message': f'无法解析 Paxx12 Firmware Config 设置: {e}'
+            }
+
+    def _set_paxx12_adaptive_bed_level(self, ip):
+        """Select adaptive mesh using Paxx12's supported Firmware Config API."""
+        try:
+            response = self._paxx12_firmware_config_api(
+                ip,
+                'POST',
+                '/api/settings/bed_leveling_force/adaptive',
+                timeout=90,
+            )
+            if not response.get('success'):
+                return response
+            output = response.get('output') or ''
+            if 'SUCCESS: Setting updated successfully' not in output or 'ERROR:' in output:
+                detail = output.strip()[-600:]
+                return {
+                    'success': False,
+                    'message': 'Firmware Config 未确认区域调平设置成功'
+                               + (f': {detail}' if detail else '')
+                }
+            return {'success': True, 'message': output.strip()}
+        except Exception as e:
+            return {'success': False, 'message': str(e)}
 
     def check_printer_plugin_installed(self, address):
         """SSH 检查打印机上是否已安装插件"""
         try:
             ip = address.strip().split(':')[0] if ':' in address else address.strip()
             plink = r'C:\Program Files\PuTTY\plink.exe'
-            cmd = [plink, '-no-antispoof', '-pw', 'snapmaker',
-                   '-hostkey', 'ssh-ed25519 255 SHA256:tcB++7BmRj2YKZ1VUygY4Qji336ughrpINlEEXUgTxA',
+            if not os.path.exists(plink):
+                return {'success': False, 'installed': False, 'message': '未找到 PuTTY plink.exe'}
+            cmd = [plink, '-batch', '-no-antispoof', *self._u1_ssh_auth(), '-hostkey',
+                   self._u1_session_hostkey(ip),
                    f'root@{ip}',
                    'test -f /home/lava/klipper/klippy/extras/gcode_shell_command.py '
+                   '&& test -x /usr/local/sbin/mbrush-usb-network '
+                   '&& test -f /etc/init.d/S59mbrush-usb-network '
+                   '&& test -f /etc/udev/rules.d/99-mbrush-usb-network.rules '
                    '&& echo INSTALLED || echo NOT_FOUND']
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            if result.returncode != 0:
+                msg = (result.stderr or result.stdout or '').strip()
+                return {'success': False, 'installed': False, 'message': msg or 'SSH 检查失败'}
             installed = 'INSTALLED' in result.stdout
+            if not installed:
+                return {'success': True, 'installed': False, 'message': '未安装'}
+            mesh_status = self._get_paxx12_bed_level_setting(ip)
+            if not mesh_status.get('success'):
+                return {
+                    'success': False,
+                    'installed': False,
+                    'message': '插件文件已安装，但无法确认固件区域调平状态：'
+                               + mesh_status.get('message', '未知错误')
+                }
+            if mesh_status.get('current') != 'adaptive':
+                return {
+                    'success': True,
+                    'installed': False,
+                    'message': '插件文件已安装，但 Paxx12 区域调平尚未启用'
+                }
+            if not self._local_paxx_adaptive_mesh_profile_ready():
+                return {
+                    'success': True,
+                    'installed': False,
+                    'message': '打印机已安装；本机 MKPSpectrum U1 切片预设尚未启用区域调平'
+                }
             return {'success': True, 'installed': installed,
                     'message': '已安装' if installed else '未安装'}
         except Exception as e:
             print(f"检查插件异常: {e}")
             return {'success': False, 'installed': False, 'message': str(e)}
 
-    def install_printer_plugin(self, address):
-        """SSH 安装 gcode_shell_command.py 到打印机，并注入 MBRUSH_START 宏"""
+    # ------------------------------------------------------------------
+    # 设备页悬浮窗：只读检查 shell 插件 + 不规则网床是否已注入
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _mesh_bundle_dir():
+        base_dir = sys._MEIPASS if getattr(sys, 'frozen', False) else os.path.dirname(__file__)
+        return os.path.join(base_dir, 'klipper_mesh')
+
+    def _load_mesh_bundle(self):
+        """读取随程序发布的不规则网床固件包，返回 (manifest, 带本地哈希的文件列表)。"""
+        import hashlib
+        bundle_dir = self._mesh_bundle_dir()
+        manifest_path = os.path.join(bundle_dir, 'MANIFEST.json')
+        if not os.path.isfile(manifest_path):
+            return None, []
+        with open(manifest_path, 'r', encoding='utf-8') as fh:
+            manifest = json.load(fh)
+        files = []
+        for entry in manifest.get('files') or []:
+            name = str(entry.get('name') or '')
+            path = os.path.join(bundle_dir, name)
+            if not name or not os.path.isfile(path):
+                continue
+            with open(path, 'rb') as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            item = dict(entry)
+            item['path'] = path
+            item['local_sha256'] = digest
+            files.append(item)
+        return manifest, files
+
+    MKP_FEATURE_VERSION = '2026.12.25.2'
+
+    @staticmethod
+    def _mkp_feature_files(base_dir):
+        """MKPSpectrum touchscreen and safety modules shipped to U1."""
+        import hashlib
+        files = []
+        for name in ('mkp_ink_guard.py', 'mkp_flat_height.py', 'mkp_flat_panel.py'):
+            path = os.path.join(base_dir, name)
+            if not os.path.isfile(path):
+                raise FileNotFoundError('MKP U1 feature file missing: ' + name)
+            with open(path, 'rb') as fh:
+                digest = hashlib.sha256(fh.read()).hexdigest()
+            files.append({'name': name, 'path': path, 'local_sha256': digest})
+        return files
+
+    def check_printer_injection_status(self, address=None):
+        """只读检查：shell 插件与不规则网床固件包是否已注入。
+
+        不写设备、不重启 Klipper。返回的 items 供设备页悬浮窗逐项展示。
+        """
+        import hashlib
+        empty = {'success': True, 'ssh_ready': False, 'injected': False,
+                 'items': [], 'message': ''}
         try:
+            addr = (address or '').strip()
+            if not addr:
+                settings = self.load_printer_settings()
+                addr = ((settings.get('settings') or {}).get('printerAddress') or '').strip()
+            if not addr:
+                empty['message'] = '未配置打印机地址'
+                return empty
+            ip = addr.split(':')[0] if ':' in addr else addr
+
+            manifest, bundle = self._load_mesh_bundle()
+            if not bundle:
+                empty['success'] = False
+                empty['message'] = '未找到随程序发布的不规则网床固件包（klipper_mesh）'
+                return empty
+
+            try:
+                hostkey = self._u1_session_hostkey(ip)
+            except Exception as exc:
+                empty['message'] = f'SSH 未就绪：{exc}'
+                return empty
+
+            plink = r'C:\Program Files\PuTTY\plink.exe'
+            if not os.path.exists(plink):
+                empty['message'] = '未找到 PuTTY plink.exe'
+                return empty
+
+            base_dir = sys._MEIPASS if getattr(sys, 'frozen', False) else os.path.dirname(__file__)
+            shell_path = os.path.join(base_dir, 'gcode_shell_command.py')
+            shell_sha = ''
+            if os.path.isfile(shell_path):
+                with open(shell_path, 'rb') as fh:
+                    shell_sha = hashlib.sha256(fh.read()).hexdigest()
+
+            feature_files = self._mkp_feature_files(base_dir)
+            feature_version = self.MKP_FEATURE_VERSION
+            klipper_dir = '/home/lava/klipper/klippy/extras'
+            persist_dir = '/oem/printer_data/klippy/extras'
+            targets = []
+            version_path = f'{persist_dir}/mkpspectrum-feature-manifest.txt'
+            targets.append({'path': version_path})
+            for entry in bundle:
+                for directory in (klipper_dir, persist_dir):
+                    targets.append({'path': f"{directory}/{entry['name']}"})
+            for directory in (klipper_dir, persist_dir):
+                targets.append({'path': f'{directory}/gcode_shell_command.py'})
+                for entry in feature_files:
+                    targets.append({'path': f"{directory}/{entry['name']}"})
+            usb_paths = ['/usr/local/sbin/mbrush-usb-network',
+                         '/etc/init.d/S59mbrush-usb-network',
+                         '/etc/udev/rules.d/99-mbrush-usb-network.rules']
+            targets.extend({'path': p} for p in usb_paths)
+            camera_paths = ['/usr/local/sbin/mkp-camera-stream',
+                            '/etc/init.d/S58mkp-camera']
+            targets.extend({'path': p} for p in camera_paths)
+
+            target_paths = json.dumps([t['path'] for t in targets])
+            remote_script = (
+                'import hashlib, json, os\n'
+                'targets = json.loads(' + repr(target_paths) + ')\n'
+                'try:\n'
+                '    installed_version = open("/oem/printer_data/klippy/extras/mkpspectrum-feature-manifest.txt").read().strip()\n'
+                'except Exception:\n'
+                '    installed_version = \"\"\n'
+                'out = {}\n'
+                'for path in targets:\n'
+                '    try:\n'
+                '        data = open(path, "rb").read()\n'
+                '        out[path] = [True, hashlib.sha256(data).hexdigest(), len(data)]\n'
+                '    except OSError:\n'
+                '        out[path] = [False, "", 0]\n'
+                'macros = ["MBRUSH_UPLOAD", "MBRUSH_FLUSH", "MBRUSH_ENCODER", "UNZIP_TEMP",\n'
+                '          "CLEAN_GCODE", "CHECK_MOTORS_AND_HOME"]\n'
+                'cfg = "/home/lava/printer_data/config/printer.cfg"\n'
+                'try:\n'
+                '    text = open(cfg, encoding="utf-8", errors="replace").read()\n'
+                '    cut = text.find("#*#")\n'
+                '    head = text[:cut] if cut >= 0 else text\n'
+                '    present = {m: ("[gcode_macro %s]" % m) in head for m in macros}\n'
+                '    present["MKP_INK_GUARD"] = "[mkp_ink_guard]" in head\n'
+                '    present["MKP_FLAT_HEIGHT"] = "[mkp_flat_height]" in head\n'
+                'except OSError:\n'
+                '    present = {m: False for m in macros}\n'
+                'moon = "/oem/printer_data/config/moonraker.conf"\n'
+                'try:\n'
+                '    webcam = "[webcam" in open(moon, encoding="utf-8", errors="replace").read()\n'
+                'except OSError:\n'
+                '    webcam = False\n'
+                'print("MKPJSON" + json.dumps({"files": out, "macros": present, "webcam": webcam, "feature_version": installed_version}))\n'
+            )
+            encoded = base64.b64encode(remote_script.encode('utf-8')).decode('ascii')
+            cmd = [
+                plink, '-batch', '-no-antispoof', *self._u1_ssh_auth(), '-hostkey', hostkey,
+                f'root@{ip}',
+                f"python3 -c \"import base64; exec(base64.b64decode('{encoded}').decode('utf-8'))\"",
+            ]
+            completed = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            stdout = completed.stdout or ''
+            payload_line = next(
+                (line for line in stdout.splitlines() if line.startswith('MKPJSON')), '')
+            if completed.returncode != 0 or not payload_line:
+                detail = (completed.stderr or stdout or '').strip()
+                empty['message'] = 'SSH 检查失败：' + (detail[-300:] or '无输出')
+                return empty
+            payload = json.loads(payload_line[len('MKPJSON'):])
+            files = payload.get('files') or {}
+            macros = payload.get('macros') or {}
+
+            def state_of(path, expected_sha):
+                info = files.get(path)
+                if not info or not info[0]:
+                    return 'missing'
+                if expected_sha and info[1] != expected_sha:
+                    return 'stale'
+                return 'ok'
+
+            items = []
+            ok_count = 0
+            for entry in bundle:
+                states = [state_of(f"{d}/{entry['name']}", entry['local_sha256'])
+                          for d in (klipper_dir, persist_dir)]
+                state = 'ok' if all(s == 'ok' for s in states) else (
+                    'missing' if 'missing' in states else 'stale')
+                ok_count += 1 if state == 'ok' else 0
+                items.append({
+                    'key': entry['name'],
+                    'label': entry.get('label') or entry['name'],
+                    'state': state,
+                    'detail': '主目录与持久目录一致' if state == 'ok' else (
+                        '设备缺少文件' if state == 'missing' else '设备版本与内置包不一致'),
+                })
+            installed_feature_version = str(payload.get('feature_version') or '')
+            feature_states = []
+            for entry in feature_files:
+                states = [state_of(f"{d}/{entry['name']}", entry['local_sha256'])
+                          for d in (klipper_dir, persist_dir)]
+                state = 'ok' if all(s == 'ok' for s in states) else (
+                    'missing' if 'missing' in states else 'stale')
+                if state != 'ok' and installed_feature_version and installed_feature_version > feature_version:
+                    state = 'stale'
+                feature_states.append(state)
+                items.append({
+                    'key': entry['name'], 'label': entry['name'], 'state': state,
+                    'detail': '运行目录与持久目录校验通过' if state == 'ok' else (
+                        '设备缺少文件' if state == 'missing' else '设备文件与当前安装包不一致'),
+                })
+            shell_states = [state_of(f'{d}/gcode_shell_command.py', shell_sha)
+                            for d in (klipper_dir, persist_dir)]
+            shell_state = 'ok' if all(s == 'ok' for s in shell_states) else (
+                'missing' if 'missing' in shell_states else 'stale')
+            ok_count += 1 if shell_state == 'ok' else 0
+            items.append({
+                'key': 'gcode_shell_command.py',
+                'label': 'shell 命令插件',
+                'state': shell_state,
+                'detail': '主目录与持久目录一致' if shell_state == 'ok' else (
+                    '设备缺少文件' if shell_state == 'missing' else '设备版本与内置包不一致'),
+            })
+            usb_ok = all((files.get(p) or [False])[0] for p in usb_paths)
+            ok_count += 1 if usb_ok else 0
+            items.append({
+                'key': 'mbrush-usb-network',
+                'label': 'mBrush USB 网卡初始化',
+                'state': 'ok' if usb_ok else 'missing',
+                'detail': '脚本、启动项与 udev 规则齐全' if usb_ok else '缺少脚本/启动项/udev 规则',
+            })
+            camera_ok = all((files.get(p) or [False])[0] for p in camera_paths)
+            ok_count += 1 if camera_ok else 0
+            items.append({
+                'key': 'mkp-camera',
+                'label': '摄像头推流服务',
+                'state': 'ok' if camera_ok else 'missing',
+                'detail': 'MJPEG 服务已就绪' if camera_ok else '缺少推流脚本或启动项',
+            })
+            webcam_ok = bool(payload.get('webcam'))
+            ok_count += 1 if webcam_ok else 0
+            items.append({
+                'key': 'moonraker-webcam',
+                'label': 'Klipper 页面摄像头',
+                'state': 'ok' if webcam_ok else 'missing',
+                'detail': 'moonraker.conf 已声明 webcam' if webcam_ok else 'moonraker.conf 没有 webcam 段',
+            })
+            missing_macros = [m for m, present in macros.items() if not present]
+            ok_count += 0 if missing_macros else 1
+            items.append({
+                'key': 'cfg-macros',
+                'label': 'printer.cfg 宏',
+                'state': 'ok' if not missing_macros else 'missing',
+                'detail': '宏齐全' if not missing_macros else '缺少：' + ', '.join(missing_macros),
+            })
+
+            # A hash mismatch means an installed version differs from this bundle,
+            # not that injection failed. In particular, newer printer-side fixes
+            # must not cause the device page to automatically reinstall an older bundle.
+            missing = [i['label'] for i in items if i['state'] == 'missing']
+            different = [i['label'] for i in items if i['state'] == 'stale']
+            repair_features = (not installed_feature_version or installed_feature_version <= feature_version)
+            feature_repair_needed = repair_features and any(s != 'ok' for s in feature_states)
+            injected = not missing and not feature_repair_needed
+            up_to_date = ok_count == len(items)
+            if injected and different:
+                message = '已注入；以下文件与内置包版本不同：' + '、'.join(different)
+            elif injected:
+                message = f'已注入：{manifest.get("name", "不规则网床")} {manifest.get("version", "")}'.strip()
+            else:
+                message = '未注入完成，待补齐：' + '、'.join(missing)
+                if different:
+                    message += '；另有版本差异：' + '、'.join(different)
+            return {
+                'success': True,
+                'ssh_ready': True,
+                'injected': injected,
+                'up_to_date': up_to_date,
+                'items': items,
+                'bundle': {
+                    'name': manifest.get('name') or '',
+                    'version': manifest.get('version') or '',
+                    'file_count': len(bundle),
+                },
+                'message': message,
+            }
+        except subprocess.TimeoutExpired:
+            empty['message'] = 'SSH 检查超时'
+            return empty
+        except Exception as e:
+            print(f'检查注入状态异常: {e}')
+            empty['success'] = False
+            empty['message'] = str(e)
+            return empty
+
+    @staticmethod
+    def _local_paxx_adaptive_mesh_paths():
+        """Return this user's MKPSpectrum OrcaSlicer U1 presets, if present."""
+        appdata = os.environ.get('APPDATA')
+        if not appdata:
+            return None, None
+        root = Path(appdata) / 'OrcaSlicer' / 'user' / 'default'
+        return (
+            root / 'machine' / 'MKPSpectrumMachine U1.json',
+            root / 'process' / 'MKPSpectrum U1.json',
+        )
+
+    def _local_paxx_adaptive_mesh_profile_ready(self):
+        """Check the user-owned presets without modifying OrcaSlicer system files."""
+        try:
+            machine_path, process_path = self._local_paxx_adaptive_mesh_paths()
+            if not machine_path or not process_path:
+                return False
+            if not machine_path.is_file() or not process_path.is_file():
+                return False
+            machine = json.loads(machine_path.read_text(encoding='utf-8'))
+            process = json.loads(process_path.read_text(encoding='utf-8'))
+            start_gcode = machine.get('machine_start_gcode')
+            if not start_gcode:
+                parent_name = machine.get('inherits')
+                if not parent_name:
+                    return False
+                parent_path = (
+                    Path(os.environ['APPDATA']) / 'OrcaSlicer' / 'system'
+                    / 'Snapmaker' / 'machine' / f'{parent_name}.json'
+                )
+                parent = json.loads(parent_path.read_text(encoding='utf-8'))
+                start_gcode = parent.get('machine_start_gcode', '')
+            mesh_lines = re.findall(
+                r'(?im)^\s*BED_MESH_CALIBRATE\b[^\r\n]*', start_gcode or ''
+            )
+            return (
+                len(mesh_lines) > 0
+                and all(re.search(r'\bADAPTIVE\s*=\s*1\b', line, re.I)
+                        for line in mesh_lines)
+                and all(re.search(r'\bIRREGULAR\s*=\s*1\b', line, re.I)
+                        for line in mesh_lines)
+                and str(process.get('exclude_object', '0')) == '1'
+                and str(process.get('gcode_label_objects', '0')) == '1'
+            )
+        except Exception:
+            return False
+
+    def _validate_local_paxx_adaptive_mesh_profile(self):
+        """Read-only prerequisite check before changing the printer."""
+        try:
+            machine_path, process_path = self._local_paxx_adaptive_mesh_paths()
+            if not machine_path or not process_path:
+                return {'success': False, 'message': '未找到 OrcaSlicer 用户配置目录'}
+            if not machine_path.is_file() or not process_path.is_file():
+                return {
+                    'success': False,
+                    'message': '未找到 MKPSpectrum U1 OrcaSlicer 用户预设'
+                }
+            machine = json.loads(machine_path.read_text(encoding='utf-8'))
+            process = json.loads(process_path.read_text(encoding='utf-8'))
+            if not isinstance(machine, dict) or not isinstance(process, dict):
+                return {'success': False, 'message': 'OrcaSlicer 用户预设格式无效'}
+
+            start_gcode = machine.get('machine_start_gcode')
+            if not start_gcode:
+                parent_name = machine.get('inherits')
+                if not parent_name:
+                    return {'success': False, 'message': 'MKPSpectrum U1 预设缺少继承来源'}
+                parent_path = (
+                    Path(os.environ['APPDATA']) / 'OrcaSlicer' / 'system'
+                    / 'Snapmaker' / 'machine' / f'{parent_name}.json'
+                )
+                if not parent_path.is_file():
+                    return {
+                        'success': False,
+                        'message': f'未找到继承的 U1 系统预设: {parent_name}'
+                    }
+                parent = json.loads(parent_path.read_text(encoding='utf-8'))
+                start_gcode = parent.get('machine_start_gcode', '')
+
+            if not re.search(
+                r'(?im)^[ \t]*BED_MESH_CALIBRATE\b[^\r\n]*',
+                start_gcode or '',
+            ):
+                return {
+                    'success': False,
+                    'message': 'U1 起始 G-code 中未找到 BED_MESH_CALIBRATE'
+                }
+            return {'success': True}
+        except Exception as e:
+            return {'success': False, 'message': f'OrcaSlicer 预设检查失败: {e}'}
+
+    def _enable_local_paxx_adaptive_mesh_profile(self):
+        """Back up and update only MKPSpectrum's user presets, never system presets."""
+        import shutil
+        backup_dir = None
+        temp_paths = {}
+        replaced_paths = []
+        try:
+            machine_path, process_path = self._local_paxx_adaptive_mesh_paths()
+            if not machine_path or not process_path:
+                return {'success': False, 'message': '未找到 OrcaSlicer 用户配置目录'}
+            if not machine_path.is_file() or not process_path.is_file():
+                return {
+                    'success': False,
+                    'message': '未找到 MKPSpectrum U1 用户预设；未修改 OrcaSlicer 系统预设'
+                }
+
+            machine = json.loads(machine_path.read_text(encoding='utf-8'))
+            process = json.loads(process_path.read_text(encoding='utf-8'))
+            start_gcode = machine.get('machine_start_gcode')
+            if not start_gcode:
+                parent_name = machine.get('inherits')
+                if not parent_name:
+                    return {'success': False, 'message': 'MKPSpectrum U1 预设缺少继承来源'}
+                parent_path = (
+                    Path(os.environ['APPDATA']) / 'OrcaSlicer' / 'system'
+                    / 'Snapmaker' / 'machine' / f'{parent_name}.json'
+                )
+                if not parent_path.is_file():
+                    return {
+                        'success': False,
+                        'message': f'未找到继承的 U1 系统预设: {parent_name}'
+                    }
+                parent = json.loads(parent_path.read_text(encoding='utf-8'))
+                start_gcode = parent.get('machine_start_gcode', '')
+
+            mesh_pattern = re.compile(
+                r'(?im)^([ \t]*)(BED_MESH_CALIBRATE\b[^\r\n]*)'
+            )
+            mesh_matches = list(mesh_pattern.finditer(start_gcode or ''))
+            if not mesh_matches:
+                return {'success': False, 'message': 'U1 起始 G-code 中未找到 BED_MESH_CALIBRATE'}
+
+            def _make_adaptive_mesh_line(match):
+                line = match.group(2)
+                command, separator, comment = line.partition(';')
+                adaptive_param = re.compile(r'(\bADAPTIVE\s*=\s*)[^\s]+', re.I)
+                if adaptive_param.search(command):
+                    command = adaptive_param.sub(r'\g<1>1', command)
+                else:
+                    command = command.rstrip() + ' ADAPTIVE=1'
+                irregular_param = re.compile(r'(\bIRREGULAR\s*=\s*)[^\s]+', re.I)
+                if irregular_param.search(command):
+                    command = irregular_param.sub(r'\g<1>1', command)
+                else:
+                    command = command.rstrip() + ' IRREGULAR=1'
+                return match.group(1) + command + separator + comment
+
+            adaptive_start_gcode = mesh_pattern.sub(
+                _make_adaptive_mesh_line,
+                start_gcode,
+            )
+
+            machine_changed = adaptive_start_gcode != machine.get('machine_start_gcode')
+            process_changed = (
+                str(process.get('exclude_object', '0')) != '1'
+                or str(process.get('gcode_label_objects', '0')) != '1'
+            )
+            if not machine_changed and not process_changed:
+                return {'success': True, 'changed': [], 'backup_dir': ''}
+
+            backup_dir = (
+                Path.home() / 'Documents' / 'MKPSpectrum' / 'backups'
+                / f'paxx12_adaptive_mesh_{datetime.now().strftime("%Y%m%d_%H%M%S_%f")}'
+            )
+            backup_dir.mkdir(parents=True, exist_ok=False)
+            changed = []
+            payloads = {}
+            if machine_changed:
+                shutil.copy2(machine_path, backup_dir / machine_path.name)
+                machine['machine_start_gcode'] = adaptive_start_gcode
+                payloads[machine_path] = (
+                    json.dumps(machine, ensure_ascii=False, indent='\t') + '\n'
+                ).encode('utf-8')
+                changed.append(str(machine_path))
+            if process_changed:
+                shutil.copy2(process_path, backup_dir / process_path.name)
+                process['exclude_object'] = '1'
+                process['gcode_label_objects'] = '1'
+                payloads[process_path] = (
+                    json.dumps(process, ensure_ascii=False, indent='\t') + '\n'
+                ).encode('utf-8')
+                changed.append(str(process_path))
+
+            # Stage every replacement first. If any commit fails, restore files
+            # already replaced from the same pre-change backup directory.
+            for path, payload in payloads.items():
+                with tempfile.NamedTemporaryFile(
+                    mode='wb',
+                    dir=str(path.parent),
+                    prefix=f'.{path.name}.',
+                    suffix='.tmp',
+                    delete=False,
+                ) as temp_file:
+                    temp_file.write(payload)
+                    temp_file.flush()
+                    os.fsync(temp_file.fileno())
+                    temp_paths[path] = Path(temp_file.name)
+                shutil.copystat(path, temp_paths[path])
+
+            for path, temp_path in temp_paths.items():
+                os.replace(temp_path, path)
+                replaced_paths.append(path)
+
+            return {
+                'success': True,
+                'changed': changed,
+                'backup_dir': str(backup_dir),
+            }
+        except Exception as e:
+            rollback_errors = []
+            for path in reversed(replaced_paths):
+                try:
+                    backup_path = backup_dir / path.name
+                    with tempfile.NamedTemporaryFile(
+                        mode='wb',
+                        dir=str(path.parent),
+                        prefix=f'.{path.name}.rollback.',
+                        suffix='.tmp',
+                        delete=False,
+                    ) as rollback_file:
+                        rollback_file.write(backup_path.read_bytes())
+                        rollback_file.flush()
+                        os.fsync(rollback_file.fileno())
+                        rollback_path = Path(rollback_file.name)
+                    shutil.copystat(backup_path, rollback_path)
+                    os.replace(rollback_path, path)
+                except Exception as rollback_error:
+                    rollback_errors.append(f'{path}: {rollback_error}')
+            for temp_path in temp_paths.values():
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            print(f'启用 OrcaSlicer 区域调平预设异常: {e}')
+            message = str(e)
+            if backup_dir:
+                message += f'；原始预设备份：{backup_dir}'
+            if rollback_errors:
+                message += '；自动回滚失败，请按备份人工恢复：' + ' | '.join(rollback_errors)
+            return {'success': False, 'message': message}
+
+    def install_printer_plugin(self, address, confirmed=False):
+        """SSH 安装 Klipper 插件、宏及 mBrush USB 网络初始化。"""
+        import time
+        try:
+            if not confirmed:
+                return {
+                    'success': False,
+                    'message': '请先在安装确认框中确认设备空闲，并同意启用区域调平和重启 Klipper。'
+                }
             ip = address.strip().split(':')[0] if ':' in address else address.strip()
+
+            profile_check = self._validate_local_paxx_adaptive_mesh_profile()
+            if not profile_check.get('success'):
+                return {
+                    'success': False,
+                    'message': '未开始安装：' + profile_check.get('message', '本机 OrcaSlicer 预设不满足条件')
+                }
+
+            # Klipper will restart while applying Force Adaptive Mesh. Fail
+            # closed unless Moonraker confirms the printer is safely idle.
+            print_status = self._get_paxx12_print_state(ip)
+            if not print_status.get('success'):
+                return {
+                    'success': False,
+                    'message': '无法确认打印机状态，未开始安装：'
+                               + print_status.get('message', 'Moonraker 状态不可用')
+                }
+            printer_state = str(print_status.get('state') or '').strip().lower()
+            if printer_state not in ('standby', 'complete', 'cancelled'):
+                return {
+                    'success': False,
+                    'message': f'打印机当前状态为 {printer_state or "unknown"}；'
+                               '请先确保没有打印、暂停或错误任务，再安装。'
+                }
+
+            mesh_status = self._get_paxx12_bed_level_setting(ip)
+            if not mesh_status.get('success'):
+                return {
+                    'success': False,
+                    'message': '未开始安装：' + mesh_status.get('message', '无法读取固件调平设置')
+                }
+            mesh_setting_before = mesh_status['current']
 
             # 定位插件文件（兼容开发环境和 PyInstaller 打包）
             if getattr(sys, 'frozen', False):
@@ -3845,28 +4915,325 @@ class ModelAPI:
             else:
                 base_dir = os.path.dirname(__file__)
             plugin_path = os.path.join(base_dir, 'gcode_shell_command.py')
+            feature_files = self._mkp_feature_files(base_dir)
+            feature_version = self.MKP_FEATURE_VERSION
             if not os.path.exists(plugin_path):
                 return {'success': False, 'message': '插件文件未找到: gcode_shell_command.py'}
+            mesh_manifest, mesh_files = self._load_mesh_bundle()
+            if not mesh_files:
+                return {'success': False,
+                        'message': '不规则网床固件包未找到（klipper_mesh/MANIFEST.json）'}
 
             pscp = r'C:\Program Files\PuTTY\pscp.exe'
             plink = r'C:\Program Files\PuTTY\plink.exe'
-            hostkey_opt = 'ssh-ed25519 255 SHA256:tcB++7BmRj2YKZ1VUygY4Qji336ughrpINlEEXUgTxA'
+            if not os.path.exists(plink):
+                return {'success': False, 'message': '未找到 PuTTY plink.exe'}
+            if not os.path.exists(pscp):
+                return {'success': False, 'message': '未找到 PuTTY pscp.exe'}
+            hostkey = self._u1_session_hostkey(ip)
+            plink_args = [
+                plink, '-batch', '-no-antispoof', *self._u1_ssh_auth(), '-hostkey', hostkey
+            ]
+            pscp_args = [pscp, '-batch', *self._u1_ssh_auth(), '-hostkey', hostkey]
 
-            # Step 1: 启用持久化
-            subprocess.run([plink, '-no-antispoof', '-pw', 'snapmaker',
-                           '-hostkey', hostkey_opt, f'root@{ip}',
-                           'touch /oem/.debug'], capture_output=True, timeout=10)
+            def _run_step(name, cmd, timeout):
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True, timeout=timeout)
+                if result.returncode != 0:
+                    detail = (result.stderr or result.stdout or '').strip()
+                    return None, (f'{name}失败: {detail or "无输出"}'
+                                  + (f'；设备备份目录：{backup_dir}' if backup_dir else ''))
+                return result, None
 
-            # Step 2: 传送插件文件
-            subprocess.run([pscp, '-pw', 'snapmaker', plugin_path,
-                           f'root@{ip}:/home/lava/klipper/klippy/extras/gcode_shell_command.py'],
-                          capture_output=True, text=True, timeout=15)
+            # Step 1: 先为所有可能被更改的设备文件建立同批次备份。
+            # 主机配置与功能文件都保留原路径结构，便于人工核对和恢复。
+            backup_dir = (
+                '/oem/printer_data/mkpspectrum-backups/mkpspectrum_'
+                + datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            )
+            backup_paths = (
+                '/home/lava/klipper/klippy/extras/gcode_shell_command.py '
+                '/oem/printer_data/klippy/extras/gcode_shell_command.py '
+                '/oem/printer_data/klippy/extras/mkp_ink_guard.py '
+                '/oem/printer_data/klippy/extras/mkp_flat_height.py '
+                '/oem/printer_data/klippy/extras/mkp_flat_panel.py '
+                '/oem/printer_data/klippy/extras/mkpspectrum-feature-manifest.txt '
+                '/home/lava/klipper/klippy/extras/mkp_ink_guard.py '
+                '/home/lava/klipper/klippy/extras/mkp_flat_height.py '
+                '/home/lava/klipper/klippy/extras/mkp_flat_panel.py '
+                '/usr/local/sbin/mbrush-usb-network '
+                '/etc/init.d/S59mbrush-usb-network '
+                '/etc/udev/rules.d/99-mbrush-usb-network.rules '
+                '/oem/printer_data/config/extended/klipper/bed_leveling_force.cfg '
+                '/oem/printer_data/config/extended/klipper/bed_leveling_adaptive_force.cfg '
+                '/home/lava/printer_data/config/printer.cfg '
+                '/home/lava/klipper/klippy/extras/bed_mesh.py '
+                '/oem/printer_data/klippy/extras/bed_mesh.py '
+                '/home/lava/klipper/klippy/extras/bed_mesh_irregular.py '
+                '/oem/printer_data/klippy/extras/bed_mesh_irregular.py '
+                '/home/lava/klipper/klippy/extras/bed_mesh_footprint.py '
+                '/oem/printer_data/klippy/extras/bed_mesh_footprint.py '
+                '/home/lava/klipper/klippy/extras/bed_mesh_grid_cover.py '
+                '/oem/printer_data/klippy/extras/bed_mesh_grid_cover.py '
+                '/home/lava/klipper/klippy/extras/bed_mesh_outline.py '
+                '/oem/printer_data/klippy/extras/bed_mesh_outline.py '
+                '/oem/.debug'
+            )
+            backup_cmd = (
+                'set -e; '
+                f'BACKUP_DIR={shlex.quote(backup_dir)}; '
+                'mkdir -p "$BACKUP_DIR"; '
+                'MANIFEST="$BACKUP_DIR/manifest.txt"; '
+                ': > "$MANIFEST"; '
+                'for path in ' + backup_paths + '; do '
+                'if [ -e "$path" ] || [ -L "$path" ]; then '
+                'printf "present %s\\n" "$path" >> "$MANIFEST"; '
+                'mkdir -p "$BACKUP_DIR$(dirname "$path")"; '
+                'cp -a "$path" "$BACKUP_DIR$path"; '
+                'else '
+                'printf "absent %s\\n" "$path" >> "$MANIFEST"; '
+                'fi; '
+                'done; '
+                'sync; '
+                'if [ ! -e /oem/.debug ]; then touch /oem/.debug; fi; '
+                'sync; '
+                'echo BACKUP_DIR="$BACKUP_DIR"'
+            )
+            _, err = _run_step(
+                '备份现有设备文件并启用持久化',
+                [*plink_args, f'root@{ip}', backup_cmd],
+                20)
+            if err:
+                return {'success': False, 'message': err}
 
-            # Step 3: 注入 cfg 宏（base64 避免 shell 转义问题）
+            # Step 4: 传送 Klipper shell 插件。
+            _, err = _run_step(
+                '传送插件文件',
+                [*pscp_args, plugin_path,
+                 f'root@{ip}:/home/lava/klipper/klippy/extras/gcode_shell_command.py'],
+                15)
+            if err:
+                return {'success': False, 'message': err}
+
+            # Step 4a: install MKPSpectrum touch/guard modules through the existing Device-tab flow.
+            feature_stage = '/tmp/mkpspectrum_features'
+            _, err = _run_step('创建 MKP 功能暂存目录',
+                               [*plink_args, f'root@{ip}', f'mkdir -p {feature_stage}'], 15)
+            if err:
+                return {'success': False, 'message': err}
+            for entry in feature_files:
+                _, err = _run_step(
+                    f"传送 {entry['name']}",
+                    [*pscp_args, entry['path'], f'root@{ip}:{feature_stage}/{entry["name"]}'], 20)
+                if err:
+                    return {'success': False, 'message': err}
+            feature_expected = ' '.join(
+                f"{entry['name']}={entry['local_sha256']}" for entry in feature_files)
+            feature_install = (
+                'set -e; cd ' + feature_stage + '; '
+                + 'python3 -m py_compile ' + ' '.join(e['name'] for e in feature_files) + '; '
+                + 'for item in ' + feature_expected + '; do '
+                + 'name=${item%%=*}; want=${item#*=}; '
+                + '[ "$(sha256sum "$name" | cut -d" " -f1)" = "$want" ] || exit 21; '
+                + 'for base in /home/lava/klipper/klippy/extras /oem/printer_data/klippy/extras; do '
+                + 'mkdir -p "$base"; cp -f "$name" "$base/.$name.new"; '
+                + 'chown lava:lava "$base/.$name.new"; chmod 644 "$base/.$name.new"; '
+                + 'mv -f "$base/.$name.new" "$base/$name"; done; done; '
+                + 'echo ' + feature_version + ' > /oem/printer_data/klippy/extras/.mkpspectrum-feature-manifest.txt.new; '
+                + 'chown lava:lava /oem/printer_data/klippy/extras/.mkpspectrum-feature-manifest.txt.new; chmod 644 /oem/printer_data/klippy/extras/.mkpspectrum-feature-manifest.txt.new; '
+                + 'mv -f /oem/printer_data/klippy/extras/.mkpspectrum-feature-manifest.txt.new /oem/printer_data/klippy/extras/mkpspectrum-feature-manifest.txt; sync'
+            )
+            _, err = _run_step('校验并安装触屏/安全模块',
+                               [*plink_args, f'root@{ip}', feature_install], 30)
+            if err:
+                return {'success': False, 'message': err + f'；设备原文件备份目录：{backup_dir}'}
+            # Step 4b: 传送不规则网床固件包，先在设备上编译校验，再原子替换。
+            staging = '/tmp/mkpspectrum_mesh'
+            _, err = _run_step(
+                '创建固件包暂存目录',
+                [*plink_args, f'root@{ip}', f'rm -rf {staging}; mkdir -p {staging}'],
+                15)
+            if err:
+                return {'success': False, 'message': err}
+            for entry in mesh_files:
+                _, err = _run_step(
+                    f"传送固件包 {entry['name']}",
+                    [*pscp_args, entry['path'], f'root@{ip}:{staging}/{entry["name"]}'],
+                    30)
+                if err:
+                    return {'success': False, 'message': err}
+            expected = ' '.join(f"{e['name']}={e['local_sha256']}" for e in mesh_files)
+            install_mesh = (
+                'set -e; cd ' + staging + '; '
+                'python3 -m py_compile ' + ' '.join(e['name'] for e in mesh_files) + '; '
+                'echo MESH_COMPILE_OK; '
+                'for item in ' + expected + '; do '
+                'name=${item%%=*}; want=${item#*=}; '
+                'got=$(sha256sum "$name" | cut -d" " -f1); '
+                '[ "$got" = "$want" ] || { echo "HASH_MISMATCH $name"; exit 1; }; '
+                'cp -f "$name" /home/lava/klipper/klippy/extras/.$name.new; '
+                'mv -f /home/lava/klipper/klippy/extras/.$name.new /home/lava/klipper/klippy/extras/$name; '
+                'chown lava:lava /home/lava/klipper/klippy/extras/$name; '
+                'chmod 644 /home/lava/klipper/klippy/extras/$name; '
+                'mkdir -p /oem/printer_data/klippy/extras; '
+                'cp -f /home/lava/klipper/klippy/extras/$name /oem/printer_data/klippy/extras/$name; '
+                'done; sync; '
+                'for item in ' + expected + '; do '
+                'name=${item%%=*}; want=${item#*=}; '
+                'for base in /home/lava/klipper/klippy/extras /oem/printer_data/klippy/extras; do '
+                '[ "$(sha256sum "$base/$name" | cut -d" " -f1)" = "$want" ] || '
+                '{ echo "VERIFY_FAILED $base/$name"; exit 1; }; '
+                'done; done; echo MESH_INSTALLED'
+            )
+            mesh_result, err = _run_step(
+                '编译并安装不规则网床固件包',
+                [*plink_args, f'root@{ip}', install_mesh],
+                90)
+            if err:
+                return {'success': False,
+                        'message': err + (f'；设备备份目录：{backup_dir}' if backup_dir else '')}
+            print(f"[install_plugin] mesh: {mesh_result.stdout.strip()[-400:]}")
+
+            # Step 5: 配置 mBrush USB 网络。
+            # mBrush 通过 RNDIS/CDC-ECM 提供 usb0；启动项覆盖开机已连接，
+            # udev 规则覆盖系统启动后的热插入。
+            _MBRUSH_USB_NETWORK_SCRIPT = """#!/bin/sh
+# Bring up the mBrush RNDIS/CDC-ECM link without touching the main network.
+iface="${1:-usb0}"
+[ "$iface" = "usb0" ] || exit 0
+ip link show dev "$iface" >/dev/null 2>&1 || exit 0
+ip link set dev "$iface" up || exit 0
+
+# The mBrush USB DHCP server assigns an address in 192.168.88.0/24.
+if ip -4 addr show dev "$iface" | grep -q 'inet 192\\.168\\.88\\.'; then
+    exit 0
+fi
+
+if command -v udhcpc >/dev/null 2>&1; then
+    # udev may run before the mBrush DHCP server is ready; retry briefly.
+    i=0
+    while [ "$i" -lt 8 ]; do
+        ip -4 addr show dev "$iface" | grep -q 'inet 192\\.168\\.88\\.' && exit 0
+        udhcpc -i "$iface" -n -q -t 3 -T 2 >/dev/null 2>&1 || true
+        ip -4 addr show dev "$iface" | grep -q 'inet 192\\.168\\.88\\.' && exit 0
+        i=$((i + 1))
+        sleep 1
+    done
+fi
+"""
+            _MBRUSH_USB_INIT_SCRIPT = """#!/bin/sh
+case "$1" in
+    start|restart)
+        /usr/local/sbin/mbrush-usb-network usb0
+        ;;
+    stop)
+        ;;
+esac
+"""
+            _MBRUSH_USB_UDEV_RULE = (
+                'ACTION=="add|change", SUBSYSTEM=="net", KERNEL=="usb0", '
+                'RUN+="/usr/local/sbin/mbrush-usb-network usb0"\n'
+            )
+
+            def _remote_write_text(path, content):
+                encoded_content = base64.b64encode(content.encode('utf-8')).decode('ascii')
+                return (
+                    'python3 -c "import base64; '
+                    f'open(\'{path}\', \'wb\').write('
+                    f'base64.b64decode(\'{encoded_content}\'))"'
+                )
+
+            usb_setup_cmd = 'set -e; ' + '; '.join([
+                'mkdir -p /usr/local/sbin /etc/init.d /etc/udev/rules.d',
+                _remote_write_text('/usr/local/sbin/mbrush-usb-network',
+                                   _MBRUSH_USB_NETWORK_SCRIPT),
+                _remote_write_text('/etc/init.d/S59mbrush-usb-network',
+                                   _MBRUSH_USB_INIT_SCRIPT),
+                _remote_write_text('/etc/udev/rules.d/99-mbrush-usb-network.rules',
+                                   _MBRUSH_USB_UDEV_RULE),
+                'chmod 755 /usr/local/sbin/mbrush-usb-network '
+                '/etc/init.d/S59mbrush-usb-network',
+                'udevadm control --reload-rules 2>/dev/null || true',
+                '/etc/init.d/S59mbrush-usb-network start',
+                'sync',
+            ])
+            _, err = _run_step(
+                '配置 mBrush USB 网络',
+                [*plink_args, f'root@{ip}', usb_setup_cmd],
+                20)
+            if err:
+                return {'success': False, 'message': err}
+
+            # Step 5.5: 摄像头。U1 固件一直在把快照写到 /tmp/.monitor.jpg，nginx 期待
+            # loopback:8080 上有个 mjpg-streamer，但原厂从不启动它；补上推流服务和
+            # moonraker 的 [webcam] 段，Klipper 页面（Fluidd）才会出现画面。
+            camera_script = os.path.join(base_dir, 'mkp_camera_stream.py')
+            if os.path.isfile(camera_script):
+                _, err = _run_step(
+                    '上传摄像头推流脚本',
+                    [*pscp_args, camera_script, f'root@{ip}:/usr/local/sbin/mkp-camera-stream'],
+                    20)
+                if err:
+                    return {'success': False, 'message': err}
+
+                _MKP_CAMERA_INIT = (
+                    "#!/bin/sh\n"
+                    "case \"$1\" in\n"
+                    "    start|restart)\n"
+                    "        killall mkp-camera-stream 2>/dev/null\n"
+                    "        /usr/local/sbin/mkp-camera-stream >/dev/null 2>&1 &\n"
+                    "        ;;\n"
+                    "    stop)\n"
+                    "        killall mkp-camera-stream 2>/dev/null\n"
+                    "        ;;\n"
+                    "esac\n"
+                )
+                camera_cmd = 'set -e; ' + '; '.join([
+                    _remote_write_text('/etc/init.d/S58mkp-camera', _MKP_CAMERA_INIT),
+                    'chmod 755 /usr/local/sbin/mkp-camera-stream /etc/init.d/S58mkp-camera',
+                    '/etc/init.d/S58mkp-camera start',
+                ])
+                _, err = _run_step('启动摄像头推流服务',
+                                   [*plink_args, f'root@{ip}', camera_cmd], 20)
+                if err:
+                    return {'success': False, 'message': err}
+
+                _WEBCAM_SCRIPT = (
+                    "import io, shutil\n"
+                    "c = '/oem/printer_data/config/moonraker.conf'\n"
+                    "t = io.open(c, encoding='utf-8').read()\n"
+                    "if '[webcam' in t:\n"
+                    "    print('CAM_EXISTS')\n"
+                    "else:\n"
+                    "    shutil.copyfile(c, c + '.mkp-bak')\n"
+                    "    block = ('\\n[webcam Snapmaker U1]\\nenabled: True\\n'\n"
+                    "             'service: mjpegstreamer\\n'\n"
+                    "             'stream_url: /webcam/?action=stream\\n'\n"
+                    "             'snapshot_url: /webcam/?action=snapshot\\n'\n"
+                    "             'aspect_ratio: 16:9\\n')\n"
+                    "    io.open(c, 'w', encoding='utf-8').write(t.rstrip('\\n') + '\\n' + block)\n"
+                    "    print('CAM_OK')\n"
+                )
+                _wenc = base64.b64encode(_WEBCAM_SCRIPT.encode()).decode()
+                _, err = _run_step(
+                    '声明 moonraker 摄像头',
+                    [*plink_args, f'root@{ip}',
+                     f'python3 -c "import base64;exec(base64.b64decode(\'{_wenc}\').decode())"'],
+                    20)
+                if err:
+                    return {'success': False, 'message': err}
+
+                _, err = _run_step('重启 Moonraker 以加载摄像头',
+                                   [*plink_args, f'root@{ip}', '/etc/init.d/S61moonraker restart'],
+                    40)
+                if err:
+                    return {'success': False, 'message': err}
+
+            # Step 6: 注入 cfg 宏（base64 避免 shell 转义问题）
             _CFG_INJECT_SCRIPT = (
                 "import sys\n"
                 "c = '/home/lava/printer_data/config/printer.cfg'\n"
-                "t = open(c, 'r').read()\n"
+                "t = open(c, 'r', newline='').read()\n"
                 "i = t.find('#*#')\n"
                 "before = t[:i] if i >= 0 else t\n"
                 "after = t[i:] if i >= 0 else ''\n"
@@ -3880,6 +5247,7 @@ class ModelAPI:
                 "        '    {% set ip = params.IP %}\\n'\n"
                 "        '    {% set file = params.FILE|default(\"\"\"\") %}\\n'\n"
                 "        '    RUN_SHELL_COMMAND CMD=mbrush_upload PARAMS=\"{ip} {file}\"\\n'\n"
+                "        '    M400\\n'\n"
                 "        '\\n'\n"
                 "        '[gcode_shell_command mbrush_upload]\\n'\n"
                 "        'timeout: 30\\n'\n"
@@ -3896,25 +5264,18 @@ class ModelAPI:
                 "        '[gcode_shell_command mbrush_flush]\\n'\n"
                 "        'timeout: 5\\n'\n"
                 "    )\n"
-                "# unzip_temp\n"
-                "if '[gcode_macro UNZIP_TEMP]' not in before:\n"
+                "if '[gcode_macro MBRUSH_ENCODER]' not in before:\n"
                 "    b += (\n"
                 "        '\\n'"
-                "        '[gcode_macro UNZIP_TEMP]\\n'\n"
+                "        '[gcode_macro MBRUSH_ENCODER]\\n'\n"
                 "        'gcode:\\n'\n"
-                "        '    RUN_SHELL_COMMAND CMD=unzip_temp\\n'\n"
-                "        '\\n'\n"
-                "        '[gcode_shell_command unzip_temp]\\n'\n"
-                "        'command: /bin/sh -c \\'"
-                "if [ -f /home/lava/printer_data/gcodes/_temp.zip ]; "
-                "then rm -rf /home/lava/printer_data/gcodes/_temp; "
-                "python3 -c \\\"import zipfile,sys;"
-                "zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])\\\" "
-                "/home/lava/printer_data/gcodes/_temp.zip "
-                "/home/lava/printer_data/gcodes/_temp; "
-                "        'rm /home/lava/printer_data/gcodes/_temp.zip; fi\\'\\n'\n"
-                "        'timeout: 300\\n'\n"
+                "        '    {% set ip = params.IP %}\\n'\n"
+                "        '    RUN_SHELL_COMMAND CMD=mbrush_encoder PARAMS=\"{ip}\"\\n'\n"
+                "        '\\n'"
+                "        '[gcode_shell_command mbrush_encoder]\\n'\n"
+                "        'timeout: 5\\n'\n"
                 "    )\n"
+                'if \'[gcode_macro UNZIP_TEMP]\' not in before:\n    b += \'\\n[gcode_macro UNZIP_TEMP]\\ngcode:\\n    RUN_SHELL_COMMAND CMD=unzip_temp\\n\\n[gcode_shell_command unzip_temp]\\ncommand: /bin/sh -c \\\'if [ -f /home/lava/printer_data/gcodes/_temp.zip ]; then rm -rf /home/lava/printer_data/gcodes/_temp; python3 -c "import zipfile,sys;zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" /home/lava/printer_data/gcodes/_temp.zip /home/lava/printer_data/gcodes/_temp; rm /home/lava/printer_data/gcodes/_temp.zip; fi\\\'\\ntimeout: 300\\n\'\n'
                 "# CLEAN_GCODE\n"
                 "if '[gcode_macro CLEAN_GCODE]' not in before:\n"
                 "    b += (\n"
@@ -3931,10 +5292,14 @@ class ModelAPI:
                 "    b += (\n"
                 "        '\\n'"
                 "        '[idle_timeout]\\n'\n"
-                "        'timeout: 600\\n'\n"
-                "        'gcode:\\n'\n"
-                "        '    M84\\n'\n"
+                "        'timeout: 300\\n'\n"
+                "        'timeout_on_pause: 9999999999\\n'\n"
                 "    )\n"
+                "# MKPSpectrum touchscreen/safety sections\n"
+                "if '[mkp_ink_guard]' not in before:\n"
+                "    b += '\\n[mkp_ink_guard]\\nstate_file: /oem/printer_data/config/mkp_ink_guard.json\\n'\n"
+                "if '[mkp_flat_height]' not in before:\n"
+                "    b += '\\n[mkp_flat_height]\\n'\n"
                 "# CHECK_MOTORS_AND_HOME\n"
                 "if '[gcode_macro CHECK_MOTORS_AND_HOME]' not in before:\n"
                 "    b += (\n"
@@ -3942,7 +5307,7 @@ class ModelAPI:
                 "        '[gcode_macro CHECK_MOTORS_AND_HOME]\\n'\n"
                 "        'gcode:\\n'\n"
                 "        '    {% if \\'z\\' not in printer.toolhead.homed_axes %}\\n'\n"
-                "        '        RESPOND MSG=\\\"Axis not homed, running G28\\\"\\n'\n"
+                "        '        RESPOND MSG=\\\"Motors off, running G28\\\"\\n'\n"
                 "        '        G28\\n'\n"
                 "        '    {% else %}\\n'\n"
                 "        '        RESPOND MSG=\\\"no need for G28\\\"\\n'\n"
@@ -3952,7 +5317,7 @@ class ModelAPI:
                 "    print('CFG_EXISTS')\n"
                 "    sys.exit(0)\n"
                 "r = before + b + after\n"
-                "open(c, 'w').write(r)\n"
+                "open(c, 'w', newline='').write(r)\n"
                 "print('CFG_OK')\n"
             )
             encoded = base64.b64encode(_CFG_INJECT_SCRIPT.encode()).decode()
@@ -3960,26 +5325,88 @@ class ModelAPI:
                 f'python3 -c "import base64, sys; '
                 f'exec(base64.b64decode(\'{encoded}\').decode())"'
             )
-            cfg_result = subprocess.run(
-                [plink, '-no-antispoof', '-pw', 'snapmaker',
-                 '-hostkey', hostkey_opt, f'root@{ip}', inject_cmd],
-                capture_output=True, text=True, timeout=15)
+            cfg_result, err = _run_step(
+                '注入 cfg 宏',
+                [*plink_args, f'root@{ip}', inject_cmd],
+                15)
+            if err:
+                return {'success': False, 'message': err}
 
             print(f"[install_plugin] cfg inject: {cfg_result.stdout.strip()}")
 
-            # Step 4: 修正权限 + 备份 + 重启 Klipper
-            setup_result = subprocess.run([plink, '-no-antispoof', '-pw', 'snapmaker',
-                                          '-hostkey', hostkey_opt, f'root@{ip}',
-                                          'chown lava:lava /home/lava/klipper/klippy/extras/gcode_shell_command.py; '
-                                          'chmod 644 /home/lava/klipper/klippy/extras/gcode_shell_command.py; '
-                                          'mkdir -p /oem/printer_data/klippy/extras; '
-                                          'cp /home/lava/klipper/klippy/extras/gcode_shell_command.py /oem/printer_data/klippy/extras/gcode_shell_command.py; '
-                                          'sync; /etc/init.d/S60klipper restart'],
-                                         capture_output=True, text=True, timeout=30)
+            # Step 7: 将插件持久化；Firmware Config 的设置会负责后续 Klipper 重启。
+            setup_result, err = _run_step(
+                '修正权限并持久化插件',
+                [*plink_args, f'root@{ip}',
+                 'set -e; chown lava:lava /home/lava/klipper/klippy/extras/gcode_shell_command.py; '
+                 'chmod 644 /home/lava/klipper/klippy/extras/gcode_shell_command.py; '
+                 'mkdir -p /oem/printer_data/klippy/extras; '
+                 'cp /home/lava/klipper/klippy/extras/gcode_shell_command.py /oem/printer_data/klippy/extras/gcode_shell_command.py; '
+                 'sync'],
+                15)
+            if err:
+                return {
+                    'success': False,
+                    'message': f'{err}；设备原文件备份目录：{backup_dir}'
+                }
 
-            if 'Starting klipper' in setup_result.stdout or 'All passed' in setup_result.stdout:
-                return {'success': True, 'message': '安装完成，Klipper 已重启'}
-            return {'success': True, 'message': '文件已安装，请手动重启 Klipper'}
+            if mesh_setting_before != 'adaptive':
+                mesh_result = self._set_paxx12_adaptive_bed_level(ip)
+                if not mesh_result.get('success'):
+                    return {
+                        'success': False,
+                        'message': '插件和 mBrush 文件已部署，但 Paxx12 区域调平设置失败；'
+                                   + mesh_result.get('message', '未知错误')
+                                   + f'；设备原文件备份目录：{backup_dir}'
+                    }
+
+                # The API restarts Klipper as part of applying the setting.
+                # Read back the setting to avoid reporting success on an
+                # interrupted or rejected Firmware Config operation.
+                mesh_verified = False
+                for attempt in range(5):
+                    time.sleep(2 if attempt else 1)
+                    verify_status = self._get_paxx12_bed_level_setting(ip)
+                    if verify_status.get('success') and verify_status.get('current') == 'adaptive':
+                        mesh_verified = True
+                        break
+                if not mesh_verified:
+                    return {
+                        'success': False,
+                        'message': '插件文件已部署，但 Firmware Config 未能确认区域调平已启用；'
+                                   f'请检查设备设置。设备原文件备份目录：{backup_dir}'
+                    }
+            else:
+                # If the Paxx12 setting was already active, its API has no
+                # reason to restart Klipper; restart once for the new plugin.
+                restart_result, err = _run_step(
+                    '重启 Klipper 以加载插件',
+                    [*plink_args, f'root@{ip}', '/etc/init.d/S60klipper restart'],
+                    30)
+                if err:
+                    return {
+                        'success': False,
+                        'message': f'{err}；设备原文件备份目录：{backup_dir}'
+                    }
+                setup_result = restart_result
+
+            profile_result = self._enable_local_paxx_adaptive_mesh_profile()
+            if not profile_result.get('success'):
+                return {
+                    'success': False,
+                    'message': '设备插件与 Paxx12 区域调平已配置，但本机 OrcaSlicer 预设更新失败：'
+                               + profile_result.get('message', '未知错误')
+                               + f'；设备原文件备份目录：{backup_dir}'
+                }
+
+            mesh_label = str((mesh_manifest or {}).get('name') or '不规则网床')
+            return {
+                'success': True,
+                'message': f'插件、{mesh_label}、Paxx12 区域调平与本机 OrcaSlicer 切片预设已配置。'
+                           f'设备原文件备份：{backup_dir}'
+                           + (f'；本机预设备份：{profile_result["backup_dir"]}'
+                              if profile_result.get('backup_dir') else '')
+            }
         except Exception as e:
             print(f"安装插件异常: {e}")
             return {'success': False, 'message': str(e)}
@@ -4178,6 +5605,91 @@ class ModelAPI:
     #     self._tray_app = None
     #     self._tray_thread = None
 
+    def _moonraker_base_url(self):
+        """从 printer_settings.json 读 U1 地址（不写死 IP）。"""
+        import json as _json
+        from pathlib import Path as _Path
+        settings_path = _Path.home() / 'Documents' / 'MKPSpectrum' / 'printer_settings.json'
+        with open(settings_path, 'r', encoding='utf-8') as f:
+            data = _json.load(f)
+        addr = (data.get('printerAddress') or '').strip()
+        # 地址可能带端口（192.168.2.113:80），Moonraker 固定走 7125
+        if addr.count(':') == 1:
+            addr = addr.split(':', 1)[0]
+        if not addr:
+            raise RuntimeError('未配置打印机地址')
+        return f'http://{addr}:7125'
+
+    def upload_slice_files(self, gcode_path=None):
+        """把一份切好的 GCode 和同目录的 _temp.zip 都上传到 U1（Moonraker），不启动打印。
+
+        这是 OrcaSlicer 内嵌页「切片完成后自动上传」的入口，也供 GUI 复用：
+          * gcode_path 为空时先取内部切片状态里的 gcode_path，
+            再退回到 Temp/Gcode 下最新的 MKPS_*.gcode。
+          * _temp.zip 必须与 GCode 同目录（run_slice 的 zip_dir 就是 Gcode 目录）。
+        返回 {success, error, gcode_name, gcode_uploaded, zip_uploaded, base_url}。
+        """
+        import json as _json  # noqa: F401  (保持与其余方法一致的 import 习惯)
+        import requests
+        from pathlib import Path as _Path
+
+        result = {'success': False, 'error': '', 'gcode_name': '',
+                  'gcode_uploaded': False, 'zip_uploaded': False, 'base_url': ''}
+
+        try:
+            path = (gcode_path or '').strip()
+            if not path:
+                with self._slice_lock:
+                    path = self._slice_status.get('gcode_path', '') or ''
+            if not path or not os.path.exists(path):
+                gcode_dir = _Path.home() / 'Documents' / 'MKPSpectrum' / 'Temp' / 'Gcode'
+                candidates = sorted(gcode_dir.glob('MKPS_*.gcode'),
+                                    key=lambda p: p.stat().st_mtime, reverse=True)
+                path = str(candidates[0]) if candidates else ''
+            if not path or not os.path.exists(path):
+                result['error'] = '没有可上传的 GCode，请先完成切片'
+                return result
+
+            base = self._moonraker_base_url()
+            result['base_url'] = base
+            upload_url = base + '/server/files/upload'
+            name = os.path.basename(path)
+            result['gcode_name'] = name
+
+            with open(path, 'rb') as fh:
+                resp = requests.post(upload_url,
+                                     files={'file': (name, fh, 'application/octet-stream')},
+                                     timeout=120)
+            if resp.status_code not in (200, 201, 202):
+                result['error'] = 'GCode 上传失败: Moonraker 返回 %s: %s' % (
+                    resp.status_code, resp.text[:200])
+                return result
+            result['gcode_uploaded'] = True
+
+            zip_path = os.path.join(os.path.dirname(path), '_temp.zip')
+            if os.path.exists(zip_path):
+                with open(zip_path, 'rb') as fh:
+                    zresp = requests.post(upload_url,
+                                          files={'file': ('_temp.zip', fh, 'application/zip')},
+                                          timeout=300)
+                if zresp.status_code in (200, 201, 202):
+                    result['zip_uploaded'] = True
+                else:
+                    result['error'] = '_temp.zip 上传失败: Moonraker 返回 %s: %s' % (
+                        zresp.status_code, zresp.text[:200])
+                    return result
+            else:
+                result['error'] = '_temp.zip 不存在: %s' % zip_path
+                return result
+
+            result['success'] = True
+            print('[上传] 已上传 %s + _temp.zip → %s' % (name, base))
+            return result
+        except Exception as exc:
+            result['error'] = '%s: %s' % (type(exc).__name__, exc)
+            print('[上传] 上传异常: %s' % result['error'])
+            return result
+
     def upload_gcode_to_printer(self):
         """仅上传后处理 GCode 到 3D 打印机（Klipper/Moonraker），不启动打印。
 
@@ -4293,15 +5805,14 @@ class ModelAPI:
                 return {'success': False, 'error': '无法读取打印机设置', 'detail': ''}
             s = settings.get('settings', {})
             printer_addr = (s.get('printerAddress') or '').strip()
-            head_addr = (s.get('headAddress') or '').strip()
         except Exception as e:
             return {'success': False, 'error': f'读取设置失败: {e}', 'detail': ''}
 
-        if not printer_addr and not head_addr:
+        if not printer_addr:
             return {
                 'success': False,
-                'error': '未配置打印机地址和喷墨头地址',
-                'detail': '请点击打印机选择旁的编辑按钮配置网络地址'
+                'error': '未配置打印机地址',
+                'detail': '请点击打印机选择旁的编辑按钮配置 U1 地址'
             }
 
         # ---- 2. 准备 GCode 文件 ----
@@ -4757,16 +6268,19 @@ class ModelAPI:
             raise ValueError(f'Orca 预设 {name} 的 print_host 不是有效的 Moonraker 主机')
         return f'[{url.hostname}]' if ':' in url.hostname else url.hostname
 
-    def planar_strip_slice(self, png_base64, z_height=0.0, config_name=None, inkjet=None):
+    def planar_strip_slice(self, png_base64, z_height=0.0, substrate='paper', config_name=None, inkjet=None,
+                           adjust_on_printer=False):
         """平面打印条带切割（整层量化、满幅分带、块合并、
         MBRUSH_UPLOAD、MBD转换、_temp.zip打包），作为单层"0000"处理，无擦塔。
 
         参数:
             png_base64: str, canvas 导出的 base64 PNG 数据（含 data:image/png;base64 前缀）
-            z_height: float, 用户设置的Z轴打印高度 mm（默认0，用于信封/衣物等厚物体）
+            z_height: legacy numeric offset; never combine with touchscreen positioning.
+            adjust_on_printer: only for flat paper-mode jobs on an equipped U1.
 
         返回 {success, error, gcode_name, blocks, strips}。
         """
+        substrate = 'plastic' if str(substrate).lower() == 'plastic' else 'paper'
         import base64
         import glob
         import io
@@ -4784,12 +6298,21 @@ class ModelAPI:
             HEAD_INITIAL_X_MM, HEAD_INITIAL_Y_MM, BLOCK_LEADIN_MM, _calculate_travel_time,
         )
 
-        from flat_preset import prepare_planar_macros
+        from flat_preset import prepare_planar_macros, height_ready, height_plan
+        if type(adjust_on_printer) is not bool or (
+                adjust_on_printer and (substrate != 'paper' or z_height != 0)):
+            return {'success': False, 'height_error': 'mkpweb.thick_path'}
         try:
             expanded_grab, expanded_release = prepare_planar_macros(
-                inkjet, z_height)
+                inkjet, z_height, plastic=(substrate == 'plastic'))
         except ValueError as e:
             return {'success': False, 'error': str(e)}
+
+        if adjust_on_printer:
+            try:
+                expanded_grab, expanded_release = height_plan(expanded_grab, expanded_release)
+            except ValueError:
+                return {'success': False, 'height_error': 'mkpweb.thick_path'}
 
         LAYER_NAME = 'layer_0000'
         flat_tail_mm = TAIL_MM
@@ -4817,7 +6340,6 @@ class ModelAPI:
                 return {'success': False, 'error': '无法读取打印机设置'}
             s = settings.get('settings', {})
             printer_addr = self._planar_orca_host(inkjet['machine_name'])
-            head_addr = (s.get('headAddress') or '').strip()
             inkjet_range = s.get('inkjetRange') or {
                 'xMin': 10, 'xMax': 260, 'yMin': 70, 'yMax': 250
             }
@@ -4831,8 +6353,11 @@ class ModelAPI:
         if not printer_addr:
             return {'success': False, 'error': '未配置打印机地址'}
 
+        if adjust_on_printer and not height_ready(requests, printer_addr):
+            return {'success': False, 'height_error': 'mkpweb.thick_unavailable'}
+
         # ---- 3. 读取喷墨配置（XY偏移、浓度、打印速度，与 texture_generate_strips 一致）----
-        head_ip = head_addr or '192.168.1.8'
+        head_ip = MBRUSH_USB_ADDRESS
         offset_x = 0.0
         offset_y = 0.0
         shear_mm = 0.0
@@ -4844,11 +6369,29 @@ class ModelAPI:
         cmy_y = 1.0
         cmy_saturation = 0.0
         cmy_brightness = 0.0
+        cmy_contrast = 1.0
+        repeat_count = 1
         dry_time = 3
+        drying_speed = 20.0
+        drying_distance = 1.0
+        drying_line_spacing = 0.3
+        drying_pattern = 'grid'
+        drying_wave_radius = 3.0
+        drying_wave_segment = 5.0
+        drying_partition_repeats = 10
+        drying_partition_length = 10.0
+        drying_partition_width = 5.0
+        drying_tool = 0
+        drying_temperature = 300
+        _steelbrush_grab = 'GRAB_STEELBRUSH'
+        _steelbrush_release = 'RELEASE_STEELBRUSH'
         try:
+            # 必须读“当前配置”，不能再写死 MKP standard：用户保存/切换的配置名可能不是它。
             _cfg_name, cfg = self._read_inkjet_config(config_name, inkjet)
             if cfg:
                 ij = cfg.get('inkjet', {})
+                _steelbrush_grab = ij.get('steelbrush_grab_macro', _steelbrush_grab) or _steelbrush_grab
+                _steelbrush_release = ij.get('steelbrush_release_macro', _steelbrush_release) or _steelbrush_release
                 off = ij.get('offset', {})
                 offset_x = float(off.get('x', 0))
                 offset_y = float(off.get('y', 0))
@@ -4868,6 +6411,18 @@ class ModelAPI:
                 cmy_contrast = float(ij.get('contrast', 1.0))
                 repeat_count = int(ij.get('repeat_count', 1))
                 dry_time = int(ij.get('dry_time', 3))
+                drying = ij.get('drying', {})
+                drying_speed = max(0.1, float(drying.get('speed', 20)))
+                drying_distance = max(0.0, float(drying.get('distance', 1)))
+                drying_line_spacing = max(0.05, min(10.0, float(drying.get('line_spacing', 0.3))))
+                drying_pattern = str(drying.get('pattern', 'grid') or 'grid').lower()
+                drying_wave_radius = max(0.1, min(100.0, float(drying.get('wave_radius', 3.0))))
+                drying_wave_segment = max(0.5, min(100.0, float(drying.get('wave_segment', 5.0))))
+                drying_partition_repeats = max(1, min(1000, int(drying.get('partition_repeats', 10))))
+                drying_partition_length = max(0.5, min(500.0, float(drying.get('partition_length', 10.0))))
+                drying_partition_width = max(0.5, min(500.0, float(drying.get('partition_width', 5.0))))
+                drying_tool = max(0, min(3, int(drying.get('tool', 0))))
+                drying_temperature = max(0, min(500, int(drying.get('temperature', 300))))
                 print(f'[平面打印] 喷墨配置: offset=({offset_x},{offset_y}), '
                       f'shear={shear_mm}mm, density={inkjet_density}%, speed={print_speed}mm/s, repeat={repeat_count}')
         except Exception as e:
@@ -4879,6 +6434,23 @@ class ModelAPI:
                                          cmy_saturation, cmy_brightness, cmy_contrast)
         print(f'[平面打印] CMY 调节: C={cmy_c:.2f}, M={cmy_m:.2f}, Y={cmy_y:.2f}, '
               f'Sat={cmy_saturation:+.2f}, Bri={cmy_brightness:+.2f}, Contrast={cmy_contrast:.2f}')
+
+        # ---- 5. 条带参数 ----
+        scale = img_size / BED_SIZE_MM
+
+        # 平面打印没有模型 G-code；塑料干燥路径由图片实际内容包围框拟合。
+        _a16 = full_arr[:, :, 3:4].astype(np.uint16)
+        _rgb_blended = (full_arr[:, :, :3].astype(np.uint16) * _a16 + 255 * (255 - _a16)) // 255
+        content_mask = (full_arr[:, :, 3] > 0) & np.any(_rgb_blended < 255, axis=2)
+        content_rows, content_cols = np.nonzero(content_mask)
+        drying_bbox = None
+        if content_cols.size and content_rows.size:
+            drying_bbox = (
+                max(0.0, float(content_cols.min()) / scale - 2.0),
+                max(0.0, BED_SIZE_MM - float(content_rows.max() + 1) / scale - 2.0),
+                min(BED_SIZE_MM, float(content_cols.max() + 1) / scale + 2.0),
+                min(BED_SIZE_MM, BED_SIZE_MM - float(content_rows.min()) / scale + 2.0),
+            )
 
         # ---- 5. 临时目录（MBD输出 + GCode临时文件）----
         tmp_dir = tempfile.mkdtemp(prefix='mkp_flat_')
@@ -4895,6 +6467,20 @@ class ModelAPI:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {'success': False, 'error': str(exc)}
         block_counter = len(all_blocks)
+        # 逐块墨量统计：一眼看出 MBD 是否随「浓度/CMY」变化（排查“改了参数结果一样”）。
+        try:
+            _bits = 0; _total = 0
+            for _f in glob.glob(os.path.join(mbd_dir, '*.mbd')):
+                with open(_f, 'rb') as _fh:
+                    _payload = np.frombuffer(_fh.read()[16:], np.uint8)
+                _bits += int(np.unpackbits(_payload).sum())
+                _total += _payload.size * 8
+            if _total:
+                print(f'[平面打印] MBD 墨量: {_bits / _total * 100:.2f}% ' 
+                      f'(density={inkjet_density}, C={cmy_c:.2f} M={cmy_m:.2f} Y={cmy_y:.2f}, blocks={block_counter})')
+        except Exception as _e:
+            print(f'[平面打印] MBD 墨量统计失败: {_e}')
+
         if not all_blocks:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return {'success': False, 'error': '画布无可打印内容'}
@@ -4922,6 +6508,11 @@ class ModelAPI:
             prev_end_y = blk['y_mm']
 
         # ---- 8. 喷墨取放已在切片前按当前 Orca 预设展开并校验。----
+        from flat_preset import without_extrusion
+        from GCodeGenerator import _expand_macro
+        current_z = z_height if z_height > 0.001 else 0.0
+        expanded_steelbrush_grab = without_extrusion(_expand_macro(_steelbrush_grab, current_z))
+        expanded_steelbrush_release = without_extrusion(_expand_macro(_steelbrush_release, current_z))
 
         # ---- 9. 生成 GCode（完全对齐 GCodeGenerator.process_gcode 第 1593-1616 行）----
         travel_feedrate = int(travel_speed * 60)
@@ -4929,15 +6520,13 @@ class ModelAPI:
 
         inkjet_speed_int = int(print_speed)
 
-        gcode_lines = [
-            'CHECK_MOTORS_AND_HOME',
-        ]
+        gcode_lines = ['MKP_FLAT_CLEAR', 'G90'] if adjust_on_printer else []
+        gcode_lines.append('CHECK_MOTORS_AND_HOME')
         if z_height != 0:
             gcode_lines.append(f'G1 Z{z_height + 62.9:.3f} F3000 ; 移动到 Z 高度（本底62.9 + 用户设置{z_height}）')
             gcode_lines.append('PAUSE ; 暂停，确认高度后继续')
         gcode_lines.extend([
             'UNZIP_TEMP',
-            f'MBRUSH_FLUSH IP={head_ip} SPEED={inkjet_speed_int}',
         ])
         gcode_lines.extend([
             f'; Layer: {LAYER_NAME}',
@@ -4948,11 +6537,21 @@ class ModelAPI:
         ])
 
         gcode_lines.append('')
+        gcode_lines.append(f'MBRUSH_FLUSH IP={head_ip} SPEED={inkjet_speed_int}  ; ensure constant-speed mode before grab')
         gcode_lines.append(';=== GRAB INKJET HEAD ===')
         gcode_lines.append(';=== NOZZLE CLEAN ===')
         gcode_lines.append('G4 P2000  ; 等待喷嘴冲洗 2 秒')
         gcode_lines.append('')
+        if adjust_on_printer:
+            gcode_lines.extend(['G90', 'MKP_INK_BEGIN'])
         gcode_lines.append(expanded_grab)
+        if adjust_on_printer:
+            start_x = all_blocks[0]['x_mm'] + offset_x
+            start_y = all_blocks[0]['y_mm'] + offset_y
+            gcode_lines.append(
+                f'MKP_FLAT_ADJUST X={start_x:.3f} Y={start_y:.3f} '
+                f'XMIN={range_x_min:.3f} XMAX={range_x_max:.3f} '
+                f'YMIN={range_y_min:.3f} YMAX={range_y_max:.3f}')
         if z_height != 0:
             gcode_lines.append(f'G1 Z{z_height + 62.9:.3f} F3000 ; 确保 Z 高度（宏后）')
 
@@ -4967,6 +6566,11 @@ class ModelAPI:
             if not (x_end <= BED_SIZE_MM < x_end + flat_tail_mm):
                 x_end += flat_tail_mm
 
+            if adjust_on_printer and not (
+                    max(10, range_x_min) <= x_start < x_end <= min(260, range_x_max)
+                    and max(70, range_y_min) <= y_pos <= min(250, range_y_max)):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {'success': False, 'height_error': 'mkpweb.thick_path'}
             if (x_start < range_x_min or x_end > range_x_max or
                     y_pos < range_y_min or y_pos > range_y_max):
                 print(f'[喷墨范围] 阻止平面打印GCode: '
@@ -4988,8 +6592,150 @@ class ModelAPI:
             gcode_lines.append('M400  ; 等待所有动作完成')
             gcode_lines.append(f'G1 F{travel_feedrate}  ; 空驶速度')
 
-        # ---- 重复喷墨：第 2+ 次前吹干墨水、停泊、等待（中间不取放）----
-        if repeat_count > 1:
+        steelbrush_offset = (drying.get('steelbrush_offset') or {})
+        steelbrush_dx = float(steelbrush_offset.get('x', 20) or 0)
+        steelbrush_dy = float(steelbrush_offset.get('y', -10) or 0)
+        # 塑料基材始终执行钢刷表面处理；不再受旧的 drying_enabled 开关影响。
+        if substrate == 'plastic':
+            # 塑料基材：钢刷沿内容区域执行表面处理路径。
+            inkjet_start = next((i for i, line in enumerate(gcode_lines)
+                                 if line.startswith(';=== TEXTURE INKJET')), None)
+            inkjet_only = gcode_lines[inkjet_start:] if inkjet_start is not None else []
+            gcode_lines.append(expanded_release)
+            gcode_lines.append(';=== RELEASE INKJET HEAD CONFIRMED ===')
+            gcode_lines.append(f'MBRUSH_ENCODER IP={head_ip}  ; restore encoder mode after head release')
+            def _append_flat_drying_path(pass_no, path_dx=0.0, path_dy=0.0, path_dz=0.0):
+                gcode_lines.append(f';=== SURFACE TREATMENT PATH PASS {pass_no} ===')
+                gcode_lines.append(';TYPE:Surface treatment')
+                if not drying_bbox:
+                    gcode_lines.append('; no printable image bounds found')
+                    return
+                x_min, y_min, x_max, y_max = drying_bbox
+                x_min = max(0.0, min(BED_SIZE_MM, x_min))
+                x_max = max(0.0, min(BED_SIZE_MM, x_max))
+                y_min = max(0.0, min(BED_SIZE_MM, y_min))
+                y_max = max(0.0, min(BED_SIZE_MM, y_max))
+                target_z = z_height + drying_distance + path_dz
+                inkjet_clearance_z = z_height + 62.9
+                dry_feedrate = int(round(drying_speed * 60.0))
+                gcode_lines.append('G90  ; drying path uses absolute XYZ')
+                gcode_lines.append(
+                    f'G1 Z{target_z:.3f} F600  ; drying clearance above flat substrate')
+                def emit_path(points):
+                    if len(points) < 2:
+                        return
+                    for i, (px, py) in enumerate(points):
+                        gcode_lines.append(f'G0 X{px + path_dx:.3f} Y{py + path_dy:.3f} F{travel_feedrate}' if i == 0 else
+                                           f'G1 X{px + path_dx:.3f} Y{py + path_dy:.3f} F{dry_feedrate}')
+
+                if drying_pattern == 'ring':
+                    cx, cy = (x_min + x_max) * 0.5, (y_min + y_max) * 0.5
+                    radius = min(x_max - x_min, y_max - y_min) * 0.5
+                    r = radius
+                    while r > 0.05:
+                        n = max(32, int(2 * math.pi * r / 0.5))
+                        emit_path([(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n + 1)])
+                        r -= drying_line_spacing
+                elif drying_pattern == 'wave':
+                    row = y_min
+                    while row <= y_max + 1e-6:
+                        length = x_max - x_min
+                        n = max(2, int(math.ceil(length / 0.5)))
+                        emit_path([(x_min + length * i / n, row + drying_wave_radius * math.sin(2 * math.pi * (x_min + length * i / n - x_min) / max(0.1, length))) for i in range(n + 1)])
+                        row += drying_line_spacing
+                elif drying_pattern == 'rect_wave':
+                    # 45-degree staircase; each segment is at least 0.5 mm.
+                    seg = max(0.5, drying_wave_segment)
+                    x, y, direction = x_min, y_min, 1
+                    points = [(x, y)]
+                    while x < x_max - 1e-6 and y < y_max - 1e-6:
+                        nx = min(x_max, x + seg)
+                        points.append((nx, y)); x = nx
+                        ny = min(y_max, y + seg)
+                        points.append((x, ny)); y = ny
+                    emit_path(points)
+                elif drying_pattern == 'partition':
+                    cell_w, cell_h = drying_partition_length, drying_partition_width
+                    y_cell = y_min
+                    row_idx = 0
+                    while y_cell < y_max - 1e-6:
+                        y_next = min(y_max, y_cell + cell_h)
+                        x_positions = []
+                        x_cell = x_min
+                        while x_cell < x_max - 1e-6:
+                            x_next = min(x_max, x_cell + cell_w)
+                            x_positions.append((x_cell, x_next))
+                            x_cell = x_next
+                        if row_idx % 2:
+                            x_positions.reverse()
+                        for cell_x0, cell_x1 in x_positions:
+                            yy = (y_cell + y_next) * 0.5
+                            for pass_idx in range(drying_partition_repeats):
+                                emit_path([(cell_x0, yy), (cell_x1, yy)] if pass_idx % 2 == 0 else [(cell_x1, yy), (cell_x0, yy)])
+                        y_cell = y_next
+                        row_idx += 1
+                else:
+                    # x+y=c and x-y=c form perpendicular 45-degree hatch passes.
+                    # For a 45-degree line family, delta-c is normal spacing * sqrt(2).
+                    for slope, lower, upper in (
+                        (-1, x_min + y_min, x_max + y_max),
+                        (1, x_min - y_max, x_max - y_min),
+                    ):
+                        step = drying_line_spacing * math.sqrt(2.0)
+                        offsets = [lower + i * step for i in range(int((upper - lower) / step) + 1)]
+                        if upper - offsets[-1] > 1e-6:
+                            offsets.append(upper)
+                        for index, offset in enumerate(offsets):
+                            if slope == -1:
+                                start_x = max(x_min, offset - y_max)
+                                end_x = min(x_max, offset - y_min)
+                                start_y, end_y = offset - start_x, offset - end_x
+                            else:
+                                start_x = max(x_min, offset + y_min)
+                                end_x = min(x_max, offset + y_max)
+                                start_y, end_y = start_x - offset, end_x - offset
+                            if end_x - start_x < 1e-6:
+                                continue
+                            if index % 2:
+                                start_x, end_x = end_x, start_x
+                                start_y, end_y = end_y, start_y
+                            emit_path([(start_x, start_y), (end_x, end_y)])
+                gcode_lines.append(
+                    f'G1 Z{inkjet_clearance_z:.3f} F600  ; restore inkjet-head clearance')
+                gcode_lines.append(f';=== SURFACE TREATMENT PATH PASS {pass_no} END ===')
+
+            # 先暂存钢刷段；此函数位于喷墨段生成之后，稍后整体移动到喷墨头取得之前。
+            steelbrush_block_start = len(gcode_lines)
+            gcode_lines.append(';=== GRAB STEELBRUSH ===')
+            gcode_lines.append(expanded_steelbrush_grab)
+            gcode_lines.append('SET_VELOCITY_LIMIT ACCEL=20000  ; surface treatment acceleration 20k')
+            gcode_lines.append(f';=== STEELBRUSH DRYING PATH OFFSET X{steelbrush_dx:g} Y{steelbrush_dy:g} ===')
+            steelbrush_dz = float(steelbrush_offset.get('z', 0) or 0)
+            _append_flat_drying_path('STEELBRUSH', steelbrush_dx, steelbrush_dy, steelbrush_dz)
+            gcode_lines.append(';=== RELEASE STEELBRUSH ===')
+            gcode_lines.append(expanded_steelbrush_release)
+            steelbrush_block = gcode_lines[steelbrush_block_start:]
+            del gcode_lines[steelbrush_block_start:]
+            inkjet_marker = next((i for i, line in enumerate(gcode_lines)
+                                  if line.startswith(';=== GRAB INKJET HEAD ===')), len(gcode_lines))
+            gcode_lines[inkjet_marker:inkjet_marker] = steelbrush_block
+            for pass_idx in range(1, repeat_count):
+                gcode_lines.append(f';=== INKJET PASS {pass_idx + 1}/{repeat_count} ===')
+                gcode_lines.append(f'MBRUSH_FLUSH IP={head_ip} SPEED={inkjet_speed_int}  ; ensure constant-speed mode before grab')
+                gcode_lines.append(';=== GRAB INKJET HEAD ===')
+                gcode_lines.append(expanded_grab)
+                if z_height != 0:
+                    gcode_lines.append(
+                        f'G1 Z{z_height + 62.9:.3f} F3000 ; ensure flat print Z height')
+                gcode_lines.extend(inkjet_only)
+                gcode_lines.append(expanded_release)
+                gcode_lines.append(';=== RELEASE INKJET HEAD CONFIRMED ===')
+                gcode_lines.append(f'MBRUSH_ENCODER IP={head_ip}  ; restore encoder mode after head release')
+            # 表面处理只执行钢刷段；不再生成旧的喷墨干燥路径或加热头指令。
+            gcode_lines.append(f';=== END INKJET {repeat_count} PASSES ===')
+
+        # 纸质基材：第 2+ 次喷墨前继续使用辅助风扇吹干。
+        elif repeat_count > 1:
             # 提取纯喷墨移动行（不含取放宏）
             inkjet_start = None
             for i, line in enumerate(gcode_lines):
@@ -5001,6 +6747,8 @@ class ModelAPI:
                 for pass_idx in range(1, repeat_count):
                     gcode_lines.append('')
                     gcode_lines.append(f';=== REPEAT INKJET PASS {pass_idx + 1}/{repeat_count} ===')
+                    if adjust_on_printer:
+                        gcode_lines.append('MKP_FLAT_LIFT')
                     gcode_lines.append('M106 P2 S255  ; 风扇全开（吹干墨水）')
                     gcode_lines.append('G1 X251 F3000  ; 去躲风位X251')
                     gcode_lines.append('G1 Y150 F3000  ; 中间安全位Y150')
@@ -5008,16 +6756,23 @@ class ModelAPI:
                     gcode_lines.append('G4 P{}  ; 等待 {} 秒'.format(dry_time * 1000, dry_time))
                     gcode_lines.append('M106 P2 S0  ; 关闭风扇')
                     gcode_lines.append('G1 Y150 F3000  ; 退出躲风位')
+                    if adjust_on_printer:
+                        gcode_lines.append('MKP_FLAT_RESTORE')
                     gcode_lines.extend(inkjet_only)
             gcode_lines.append(f';=== END INKJET {repeat_count} PASSES ===')
 
-        # 放回喷墨头（所有重复结束后只放一次）
-        gcode_lines.append(expanded_release)
-        gcode_lines.append(';=== RELEASE INKJET HEAD ===')
+        # 塑料路径已在每遍末尾放回；纸质路径在所有重复结束后只放回一次。
+        if substrate != 'plastic':
+            if adjust_on_printer:
+                gcode_lines.append('MKP_FLAT_REMOVE')
+            gcode_lines.append(expanded_release)
+            if adjust_on_printer:
+                gcode_lines.extend(['M400', 'MKP_INK_END', 'MKP_FLAT_DONE'])
+            gcode_lines.append(';=== RELEASE INKJET HEAD ===')
 
-        gcode_lines.append('G1 Y50 F3000  ; 先Y退出到安全位')
-        gcode_lines.append('G1 X2 F3000  ; 再X归零')
-        gcode_lines.append('G1 Y2 F3000  ; 最后Y归零')
+        gcode_lines.append('G1 Y135 F3000  ; 先Y向上退离喷墨头底座安全位')
+        gcode_lines.append('G1 X2 F3000  ; 再X归零（向左）')
+        gcode_lines.append('G1 Y2 F3000  ; 最后Y归零（向下）')
         gcode_lines.append('CLEAN_GCODE  ; clean old 2D flat print files on printer')
         gcode_lines.append('SET_IDLE_TIMEOUT TIMEOUT=2147483647  ; 闲置超时设极大值，保持电机使能，免去下次G28')
         # M84 removed: CHECK_MOTORS_AND_HOME 会自动判断电机状态
@@ -5231,19 +6986,6 @@ def get_frontend_path(startup_mkp=None):
         base_path = os.path.dirname(os.path.abspath(__file__))
     frontend_dir = os.path.join(base_path, 'frontend')
     html_path = os.path.join(frontend_dir, 'index.html')
-    if startup_mkp:
-        startup_html = os.path.join(frontend_dir, 'startup_index.html')
-        with open(html_path, 'r', encoding='utf-8') as f:
-            html = f.read()
-        startup_script = (
-            '<script>window.__STARTUP_MKP_PATH = '
-            + json.dumps(startup_mkp, ensure_ascii=False)
-            + ';document.documentElement.classList.add("startup-mkp");</script>'
-        )
-        html = html.replace('<link rel="icon" href="data:,">', '<link rel="icon" href="data:,">\n    ' + startup_script, 1)
-        with open(startup_html, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(html)
-        return startup_html
     return html_path
 
 

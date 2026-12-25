@@ -14,6 +14,8 @@ CONFIG = '/home/lava/printer_data/config/gui_config.json'
 INPUT = '/dev/input/event0'
 FB = '/dev/fb0'
 POWER = Path('/sys/class/backlight/backlight/bl_power')
+DRM_STATUS = Path('/sys/class/drm/card0-DPI-1/status')
+HELPER_SOCK = '/run/mkp_panel.sock'
 FBIOBLANK = 0x4611
 DIRECTIONS = ('X-', 'X+', 'Y-', 'Y+', 'Z-', 'Z+')
 STEPS = ('10', '1', '0.1')
@@ -189,15 +191,76 @@ def contacts(fd):
     return [(n, x, y) for n, x, y in zip(ids, xs, ys) if n >= 0]
 
 
-def ensure_visible(fb, gesture, power=POWER):
+def _display_ready(power=POWER, drm_status=DRM_STATUS):
+    if power.read_text().strip() != '0':
+        return False
+    try:
+        if drm_status.exists() and drm_status.read_text().strip() != 'connected':
+            return False
+    except OSError:
+        pass
+    return True
+
+
+def _helper_request(helper, cmd):
+    if helper is None:
+        return False
+    try:
+        helper.sendall(cmd + b'\n')
+        return helper.recv(64).startswith(b'ok')
+    except OSError:
+        return False
+
+
+def ensure_visible(fb, gesture, power=POWER, drm_status=DRM_STATUS, helper=None):
     """Never use a blind press or a wake touch to jog or confirm a job."""
-    if power.read_text().strip() == '0':
+    if _display_ready(power, drm_status):
         return True
     import fcntl
     gesture.blocked = True
     gesture.contact = gesture.key = None
+    # Unblanking fb0 alone does not wake the U1 panel: DRM DPI-1 status and
+    # backlight bl_power are root-owned sysfs files, so ask the root helper
+    # first and fall back to direct writes when running with privileges.
+    if not _helper_request(helper, b'wake'):
+        try:
+            if drm_status.exists() and drm_status.read_text().strip() != 'connected':
+                drm_status.write_text('on')
+        except OSError:
+            pass
+        try:
+            power.write_text('0')
+        except OSError:
+            pass
     fcntl.ioctl(fb, FBIOBLANK, 0)
     return False
+
+
+def _acquire_panel_session():
+    """Ask the root helper to wake the display and SIGSTOP /usr/bin/gui."""
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(2.0)
+        sock.connect(HELPER_SOCK)
+        if _helper_request(sock, b'acquire'):
+            return sock, []
+        sock.close()
+    except OSError:
+        pass
+    return None, _pause_native_gui()
+
+
+def _release_panel_session(helper, paused):
+    if helper is not None:
+        try:
+            _helper_request(helper, b'release')
+        finally:
+            try:
+                helper.close()
+            except OSError:
+                pass
+    if paused:
+        _resume_native_gui(paused)
 
 
 def _pause_native_gui():
@@ -228,7 +291,7 @@ def _resume_native_gui(paused):
             pass
 
 
-def _screen_owned(channel):
+def _screen_owned(channel, helper=None):
     import fcntl
     import numpy as np
     phase, xyz = json.loads(channel.recv(512))
@@ -239,7 +302,7 @@ def _screen_owned(channel):
     limit = busy = False
     last = None
     with open(INPUT, 'rb', buffering=0) as touch, open(FB, 'r+b', buffering=0) as fb:
-        ensure_visible(fb, gesture)
+        ensure_visible(fb, gesture, helper=helper)
         if contacts(touch) != []:
             raise RuntimeError('Touch in progress')
         fcntl.ioctl(touch, 0x40044590, 1)  # EVIOCGRAB; automatically released on close
@@ -264,7 +327,7 @@ def _screen_owned(channel):
                     if now - previous > .25:
                         gesture.blocked = True
                     previous = now
-                    if not ensure_visible(fb, gesture):
+                    if not ensure_visible(fb, gesture, helper=helper):
                         time.sleep(.10)
                         continue
                     fingers = contacts(touch)
@@ -291,11 +354,11 @@ def _screen_owned(channel):
 
 
 def screen(channel):
-    native_gui = _pause_native_gui()
+    helper, native_gui = _acquire_panel_session()
     try:
-        _screen_owned(channel)
+        _screen_owned(channel, helper=helper)
     finally:
-        _resume_native_gui(native_gui)
+        _release_panel_session(helper, native_gui)
 
 
 if __name__ == '__main__':

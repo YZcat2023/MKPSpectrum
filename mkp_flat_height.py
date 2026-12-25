@@ -11,8 +11,8 @@ import time
 
 PANEL = Path(__file__).with_name('mkp_flat_panel.py')
 CLEARANCE = 133.0
-# U1 end-of-print position measured by the user: G-code Z=133.
-END_Z = 133.0
+# U1 PRINT_END lowers the platform to G-code Z=200 when the job finishes.
+END_Z = 200.0
 # U1 flat inkjet envelope, narrower than the mechanical travel limits.
 LIMITS = ((10., 260.), (70., 250.), (62., 122.9))
 GATES = ('clear', 'adjust', 'remove', 'fault', 'home', 'move')
@@ -53,7 +53,7 @@ class FlatHeight:
         self.available = False
         self.timer = self.reactor.register_timer(self._poll)
         self.fault_timer = self.reactor.register_timer(self._fault_poll)
-        self.fault_ack = self.fault_previous = self.fault_reason = None
+        self.fault_ack = self.fault_previous = self.fault_reason = self.fault_file = None
         for action in ('clear', 'adjust', 'lift', 'restore', 'remove', 'done', 'jog'):
             self.gcode.register_command('MKP_FLAT_' + action.upper(), getattr(self, action))
         self.printer.register_event_handler('klippy:ready', self._ready)
@@ -103,7 +103,7 @@ class FlatHeight:
         self.reactor.update_timer(self.timer, self.reactor.NEVER)
         self.reactor.update_timer(self.fault_timer, self.reactor.NEVER)
         self.job = self.height = self.last_xyz = self.origin = self.base = None
-        self.fault_ack = self.fault_previous = self.fault_reason = None
+        self.fault_ack = self.fault_previous = self.fault_reason = self.fault_file = None
         self.phase = 'idle'
 
     def _expect(self, cmd, phase):
@@ -276,12 +276,14 @@ class FlatHeight:
         avoids taking the G-code mutex that the calling command already holds.
         """
         if self.phase == 'fault':
-            return self.job is not None
-        if self.phase == 'idle' or self.job is None:
+            return self.fault_file is not None
+        active_file = self.job or getattr(getattr(self, 'sd', None), 'current_file', None)
+        if not self.available or active_file is None:
             return False
         self._close()
         self.fault_previous = self.phase
         self.fault_reason = reason
+        self.fault_file = active_file
         self.fault_ack = None
         self.phase = 'fault'
         self.reactor.update_timer(self.fault_timer, self.reactor.NOW)
@@ -294,8 +296,10 @@ class FlatHeight:
 
     def _fault_poll(self, eventtime):
         try:
-            if self.phase != 'fault' or self.job is None or self.sd.current_file is not self.job:
+            if (self.phase != 'fault' or self.fault_file is None
+                    or self.sd.current_file is not self.fault_file):
                 self._close()
+                self.fault_file = None
                 return self.reactor.NEVER
             if self.channel is None:
                 self._open()
@@ -308,14 +312,16 @@ class FlatHeight:
                 self.fault_ack = 'retry'
                 self._close()
                 self.reactor.update_timer(self.fault_timer, self.reactor.NEVER)
-                self.phase = self.fault_previous or 'printing'
+                self.phase = self.fault_previous or 'idle'
                 self.fault_previous = None
+                self.fault_file = None
                 return self.reactor.NEVER
             return self.reactor.monotonic() + .025
         except Exception:
             logging.exception('MKP inkjet fault dialog interrupted')
             self._close()
             self.reactor.update_timer(self.fault_timer, self.reactor.NEVER)
+            self.fault_file = None
             self.fault_ack = 'abort'
             return self.reactor.NEVER
 

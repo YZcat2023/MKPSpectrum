@@ -15,6 +15,7 @@ import requests
 from flat_preset import height_plan, height_ready
 from mkp_flat_height import FlatHeight, LIMITS, jog_target
 from mkp_flat_panel import Gesture, KEYS, DIRECTIONS, STEPS, TOP, FAULT_FOOTER, hit, ensure_visible
+import mkp_panel_helper
 from gcode_shell_command import ShellCommand, _MbrushUnavailable
 
 GRAB = 'G1 Y135 F20000\nG1 X250 F20000\nG1 Y50 F2000\nG1 Y8 F2000\nZUPADJUST\nG1 Y90 F2000'
@@ -32,13 +33,18 @@ class InputTests(unittest.TestCase):
         g.sample([], 0)
         g.sample([finger('Z-')], .2)
         power = Mock()
-        power.read_text.side_effect = ['4\n', '0\n']
+        power.read_text.side_effect = ['4\n', '0\n', '0\n']
+        drm_status = Mock()
+        drm_status.exists.return_value = True
+        drm_status.read_text.side_effect = ['disconnected\n', 'disconnected\n', 'disconnected\n', 'connected\n']
         fb = object()
         ioctl = Mock()
         with patch.dict('sys.modules', {'fcntl': Mock(ioctl=ioctl)}):
-            self.assertFalse(ensure_visible(fb, g, power))
-            self.assertTrue(ensure_visible(fb, g, power))
-        ioctl.assert_called_once_with(fb, 0x4611, 0)
+            self.assertFalse(ensure_visible(fb, g, power, drm_status))
+            self.assertFalse(ensure_visible(fb, g, power, drm_status))
+            self.assertTrue(ensure_visible(fb, g, power, drm_status))
+        self.assertEqual(ioctl.call_count, 2)
+        ioctl.assert_called_with(fb, 0x4611, 0)
         self.assertIsNone(g.sample([finger('Z-')], 1))
         self.assertIsNone(g.sample([], 1.2))
         g.sample([finger('Z-')], 1.5)
@@ -117,6 +123,21 @@ class InputTests(unittest.TestCase):
             get.return_value.json.return_value = {'result': {'status': {}}}
             self.assertFalse(height_ready(requests, 'offline.invalid'))
 
+    def test_panel_helper_releases_gui_on_disconnect(self):
+        mgr = mkp_panel_helper.PanelSessionManager()
+        conn = Mock()
+        conn.recv.side_effect = [b'acquire\n', b'']
+        with patch.object(mkp_panel_helper, 'wake_display') as wake, \
+                patch.object(mkp_panel_helper, 'find_native_gui_pids', return_value=[1340]), \
+                patch.object(mkp_panel_helper, 'signal_pids', side_effect=[[1340], [1340]]) as sig, \
+                patch.object(mkp_panel_helper.signal, 'SIGSTOP', 19, create=True), \
+                patch.object(mkp_panel_helper.signal, 'SIGCONT', 18, create=True):
+            mkp_panel_helper.handle_client(conn, mgr)
+        wake.assert_called_once()
+        self.assertEqual(sig.call_count, 2)
+        self.assertEqual(sig.call_args_list[0][0], ([1340], 19))
+        self.assertEqual(sig.call_args_list[1][0], ([1340], 18))
+
 
 class DeviceTests(unittest.TestCase):
     def setUp(self):
@@ -148,7 +169,7 @@ class DeviceTests(unittest.TestCase):
             'possibly_mounted' if self.mounted else 'docked')
         h.gcode, h.reactor, h.timer = Mock(), Mock(), Mock()
         h.fault_timer = Mock()
-        h.fault_ack = h.fault_previous = h.fault_reason = None
+        h.fault_ack = h.fault_previous = h.fault_reason = h.fault_file = None
         h.gcode.get_mutex.side_effect = contextlib.nullcontext
         h.reactor.monotonic.side_effect = time.monotonic
         self.commands = {}
@@ -199,11 +220,11 @@ class DeviceTests(unittest.TestCase):
         self.h.restore(self.cmd)
         self.assertEqual(self.pos, [85., 160., 112.9])
         self.h.remove(self.cmd)
-        self.assertEqual(self.pos[2], 133)  # match measured U1 end-of-print position
+        self.assertEqual(self.pos[2], 200)  # match U1 PRINT_END platform drop
         self.assertEqual(self.h.phase, 'remove')
         before_confirm = list(self.moves)
         self.send('ok')
-        self.assertEqual(self.pos[2], 133)  # do not approach dock before user clears
+        self.assertEqual(self.pos[2], 200)  # do not approach dock before user clears
         self.assertEqual(self.h.phase, 'returning')
         self.assertEqual(self.moves[:len(before_confirm)], before_confirm)
         self.mounted = False
@@ -228,13 +249,25 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(self.h.take_fault_ack(), 'retry')
         self.assertEqual(self.moves, moves)
 
+    def test_fault_dialog_also_works_without_thick_mode(self):
+        self.h._reset()
+        self.h.available = True
+        self.virtual_sdcard.current_file = object()
+        self.assertTrue(self.h.raise_fault('connection'))
+        self.assertEqual(self.h.phase, 'fault')
+        self.h.channel = Mock()
+        self.h.channel.recv.return_value = json.dumps((time.monotonic(), 'ok', 0)).encode()
+        self.h._fault_poll(time.monotonic())
+        self.assertEqual(self.h.phase, 'idle')
+        self.assertEqual(self.h.take_fault_ack(), 'retry')
+
     def test_shell_outage_waits_for_touch_retry(self):
         c = ShellCommand.__new__(ShellCommand)
         c.name = 'mbrush_upload'
         c._respond = Mock()
         c.gcode = Mock()
         c.gcode.error = Mock(side_effect=ValueError)
-        flat = Mock(phase='fault', job=object())
+        flat = Mock(phase='fault', job=object(), fault_file=object())
         flat.raise_fault.return_value = True
         flat.take_fault_ack.return_value = 'retry'
         c.printer = Mock()
@@ -244,6 +277,45 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(c._builtin_upload.call_count, 2)
         flat.raise_fault.assert_called_once_with('connection')
         c.gcode.error.assert_not_called()
+        raw_calls = [call.args[0] for call in c.gcode.respond_raw.call_args_list]
+        self.assertTrue(any(msg.startswith('// action:prompt_begin ') for msg in raw_calls))
+        self.assertTrue(any(msg == '// action:prompt_show' for msg in raw_calls))
+        self.assertTrue(any(msg == '// action:prompt_end' for msg in raw_calls))
+
+    def test_shell_outage_lowers_z_to_63_and_restores_on_upload_retry(self):
+        c = ShellCommand.__new__(ShellCommand)
+        c.name = 'mbrush_upload'
+        c._respond = Mock()
+        c.gcode = Mock()
+        toolhead = Mock()
+        toolhead.get_status.return_value = {'homed_axes': 'xyz'}
+        gcode_move = Mock()
+        gcode_move.get_status.return_value = {'gcode_position': [100., 150., 10.]}
+        flat = Mock(phase='fault', job=object(), fault_file=object())
+        flat.raise_fault.return_value = True
+        flat.take_fault_ack.return_value = 'retry'
+        c.printer = Mock()
+        c.printer.lookup_object.side_effect = lambda name, default=None: {
+            'toolhead': toolhead,
+            'gcode_move': gcode_move,
+            'mkp_flat_height': flat,
+        }.get(name, default)
+        c._builtin_upload = Mock(side_effect=[_MbrushUnavailable('offline'), None])
+        c._cmd_builtin({})
+        scripts = [call.args[0] for call in c.gcode.run_script_from_command.call_args_list]
+        self.assertEqual(scripts, ['G90\nG1 Z63.000 F2000', 'G90\nG1 Z10.000 F2000'])
+
+    def test_find_non_white_blocks_keeps_pale_tint_and_skips_pure_white(self):
+        import numpy as np
+        from strip_processor import find_non_white_blocks
+        arr = np.full((10, 40, 4), 255, dtype=np.uint8)
+        # Pure transparent pixels must still be skipped
+        arr[:, 2:5, 3] = 0
+        # Pale yellow tint (255, 255, 248) previously skipped by >245 must be kept
+        arr[2:5, 10:15] = [255, 255, 248, 255]
+        # Semi-transparent subtle tint (alpha=8, black) previously skipped by alpha>10 must be kept
+        arr[2:5, 25:30] = [0, 0, 0, 8]
+        self.assertEqual(find_non_white_blocks(arr), [(10, 15), (25, 30)])
 
     def test_manual_uses_same_jog_without_sd_or_resume(self):
         self.h._reset()
@@ -352,6 +424,9 @@ class SliceTests(unittest.TestCase):
             self.assertIn('G1 Z3.000', tail)    # release macro's ZRESTOREADJUST
             self.assertNotIn('G1 Z62.000', tail)  # never a second grab macro
             self.assertNotIn('G1 Y90', tail)
+            end_park = code.split(';=== RELEASE INKJET HEAD ===', 1)[1]
+            self.assertLess(end_park.index('G1 Y135 F3000'), end_park.index('G1 X2 F3000'))
+            self.assertLess(end_park.index('G1 X2 F3000'), end_park.index('G1 Y2 F3000'))
             get.reset_mock()
             paper = run(False)
             self.assertTrue(paper['success'], paper)
